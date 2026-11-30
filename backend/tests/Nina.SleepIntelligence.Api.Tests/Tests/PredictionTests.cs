@@ -37,7 +37,7 @@ public sealed class PredictionTests(PostgresFixture postgres) : SleepTestBase(po
         Assert.False(nap["baseline_only"]!.GetValue<bool>());                       // 12 dias de rotina: sai do cold start (D-20)
         Assert.Equal("rules-2026.10.1", nap["model_version"]!.GetValue<string>());
         Assert.Equal(Iso(Now), nap["computed_at"]!.GetValue<string>()[..20]);
-        Assert.Contains(nap["confidence"]!["level"]!.GetValue<string>(), new[] { "BUILDING", "FAIR", "GOOD" });
+        Assert.True(nap["confidence"]!["level"]!.GetValue<string>() is "BUILDING" or "FAIR" or "GOOD");
         Assert.Equal("prediction.explain.history_and_age", nap["explanation"]!["key"]!.GetValue<string>());
         Assert.Equal(9, nap["explanation"]!["params"]!["age_months"]!.GetValue<int>());
         var start = DateTimeOffset.Parse(nap["predicted_start"]!.GetValue<string>());
