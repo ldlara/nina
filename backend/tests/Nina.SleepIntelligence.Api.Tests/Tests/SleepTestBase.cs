@@ -25,7 +25,8 @@ public abstract class SleepTestBase(PostgresFixture postgres) : TrackingTestBase
         await base.InitializeAsync();
         // Papéis são globais do cluster: o papel do worker nasce NOLOGIN na migração; a infraestrutura de teste lhe dá login.
         await AdminExecAsync($"ALTER ROLE nina_worker LOGIN PASSWORD '{WorkerPassword}'");
-        Now = new DateTimeOffset(DateTimeOffset.UtcNow.Date.AddHours(11), TimeSpan.Zero);
+        // FakeTimeProvider só anda para a frente (e os tokens nascem com ele): amanhã às 11:00 UTC é sempre posterior ao relógio real.
+        Now = new DateTimeOffset(DateTimeOffset.UtcNow.Date.AddDays(1).AddHours(11), TimeSpan.Zero);
         Factory.Time.SetUtcNow(Now);
     }
 
