@@ -23,7 +23,7 @@ public sealed class GateAndWorkerTests(PostgresFixture postgres) : SleepTestBase
     [Fact]
     public async Task The_seed_ships_both_gates_open_so_the_default_product_works()
     {
-        Assert.Equal(["sleep.predictions|OPEN", "sleep.preferences|OPEN"], (await AdminRowsAsync("SELECT flag_key || '|' || status FROM nina.feature_flag WHERE flag_key LIKE 'sleep.%' ORDER BY flag_key DESC")).Select(r => (string)r[0]!).ToArray());
+        Assert.Equal(["sleep.preferences|OPEN", "sleep.predictions|OPEN"], (await AdminRowsAsync("SELECT flag_key || '|' || status FROM nina.feature_flag WHERE flag_key LIKE 'sleep.%' ORDER BY flag_key DESC")).Select(r => (string)r[0]!).ToArray());
     }
 
     [Fact]

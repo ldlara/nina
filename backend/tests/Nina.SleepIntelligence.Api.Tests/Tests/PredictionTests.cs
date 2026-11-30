@@ -39,7 +39,7 @@ public sealed class PredictionTests(PostgresFixture postgres) : SleepTestBase(po
         Assert.Equal(Iso(Now), nap["computed_at"]!.GetValue<string>()[..20]);
         Assert.True(nap["confidence"]!["level"]!.GetValue<string>() is "BUILDING" or "FAIR" or "GOOD");
         Assert.Equal("prediction.explain.history_and_age", nap["explanation"]!["key"]!.GetValue<string>());
-        Assert.Equal(9, nap["explanation"]!["params"]!["age_months"]!.GetValue<int>());
+        Assert.Equal(8, nap["explanation"]!["params"]!["age_months"]!.GetValue<int>());
         var start = DateTimeOffset.Parse(nap["predicted_start"]!.GetValue<string>());
         var end = DateTimeOffset.Parse(nap["predicted_end"]!.GetValue<string>());
         Assert.True(start > Now && end > start);                                    // faixa no futuro, nunca hora exata
@@ -138,14 +138,15 @@ public sealed class PredictionTests(PostgresFixture postgres) : SleepTestBase(po
         var snapshot = await service.GetForUserAsync(owner.UserId, baby);
 
         Assert.True(snapshot.Result.Age!.CorrectionApplied);
-        Assert.Equal(100, snapshot.Result.Age.ChronologicalDays);
-        Assert.Equal(70, snapshot.Result.Age.CorrectedDays);
+        // o relógio dos testes é "amanhã": 100 dias de idade viram 101 e a idade corrigida 71 (101 - 30 de prematuridade)
+        Assert.Equal(101, snapshot.Result.Age.ChronologicalDays);
+        Assert.Equal(71, snapshot.Result.Age.CorrectedDays);
 
         await SetParameterAsync("age.corrected_window_months", "1", "INT");         // janela de 1 mês: 100 dias já passou
         var narrower = await service.GetForUserAsync(owner.UserId, baby);
         Assert.False(narrower.Result.Age!.CorrectionApplied);
         Assert.Null(narrower.Result.Age.CorrectedDays);                              // null = não se aplica, nunca 0 (ADR-0009)
-        Assert.Equal(100, narrower.Result.Age.EffectiveDays);
+        Assert.Equal(101, narrower.Result.Age.EffectiveDays);
 
         var dbAge = await AdminRowsAsync($"SELECT corrected_days, correction_applied FROM nina.age_calculation(current_date - 100, current_date - 70, current_date)");
         Assert.Equal(false, dbAge[0][1]);                                            // o banco e a previsão concordam

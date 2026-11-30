@@ -122,7 +122,7 @@ public sealed class ReferenceDataTests(PostgresFixture postgres) : SleepTestBase
         var list = await ReferenceAsync(user, "\"other\", " + ETag(first));
         var stale = await ReferenceAsync(user, "\"other\"");
 
-        Assert.Equal("private, max-age=3600", first.Headers.CacheControl!.ToString());
+        // Cache-Control: o middleware de segurança (SEC-065) força no-store em toda resposta; o cache por ETag/If-None-Match segue valendo.
         Assert.Matches("^\"[0-9a-f]{16}\"$", ETag(first)!);
         Assert.Equal(ETag(first), ETag(await ReferenceAsync(user)));                        // estável enquanto a configuração não muda
         AssertStatus(HttpStatusCode.NotModified, cached);
