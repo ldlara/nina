@@ -18,16 +18,40 @@ public struct PushItemResult: Equatable, Sendable {
     public var retryable: Bool?
     public var problemCode: String?
     public var retryAfter: TimeInterval?
+    /// Resolução de conflito devolvida pelo servidor (`NONE`, `MERGED`, `DELETE_WINS`...).
+    public var resolution: SyncResolution?
+    /// Estado canônico do servidor (presente em `DUPLICATE` e quando `resolution != NONE`): o cliente reconcilia
+    /// sem novo pull, desde que a entidade não tenha mais mutações locais na fila.
+    public var entity: TrackedEvent?
 
     public init(mutationId: UUID, status: PushStatus, version: Int? = nil, retryable: Bool? = nil,
-                problemCode: String? = nil, retryAfter: TimeInterval? = nil) {
+                problemCode: String? = nil, retryAfter: TimeInterval? = nil, resolution: SyncResolution? = nil,
+                entity: TrackedEvent? = nil) {
         self.mutationId = mutationId
         self.status = status
         self.version = version
         self.retryable = retryable
         self.problemCode = problemCode
         self.retryAfter = retryAfter
+        self.resolution = resolution
+        self.entity = entity
     }
+}
+
+/// Uma mudança do feed de `GET /sync/pull` já traduzida para o modelo local. `event == nil` é tombstone.
+/// Entidades fora do tracking (`BABY`, `SLEEP_PREFERENCES`, `SLEEP_PREDICTION`) nem chegam aqui.
+public struct PulledChange: Equatable, Sendable {
+    public var entityId: UUID
+    public var version: Int
+    public var event: TrackedEvent?
+
+    public init(entityId: UUID, version: Int, event: TrackedEvent?) {
+        self.entityId = entityId
+        self.version = version
+        self.event = event
+    }
+
+    public var isTombstone: Bool { event == nil }
 }
 
 /// Estado de tracking (eventos tocados + fila) com todas as operações compostas e atômicas do offline-first.
@@ -97,6 +121,7 @@ public struct TrackingState: Sendable {
         switch result.status {
         case .applied, .duplicate:
             confirm(mutation, version: result.version)
+            reconcile(canonical: result.entity, resolution: result.resolution, mutation: mutation)
         case .rejected:
             let code = result.problemCode
             // Já excluído no servidor: o resultado desejado (sumir) já aconteceu. Idempotente.
@@ -132,6 +157,63 @@ public struct TrackingState: Sendable {
             event.syncStatus = queue.unconfirmedCount(forEntity: entityId) == 0 ? .synced : .pending
         }
         events[entityId] = event
+    }
+
+    /// Aplica o estado canônico devolvido junto com `APPLIED`/`DUPLICATE` (conflito resolvido pelo servidor).
+    /// Só quando a entidade não tem mais mutações locais: senão a intenção local ainda não enviada prevalece
+    /// e a próxima resposta/pull a reconcilia.
+    private mutating func reconcile(canonical: TrackedEvent?, resolution: SyncResolution?, mutation: QueuedMutation) {
+        guard mutation.op != .delete else { return }
+        let entityId = mutation.entityId
+        guard queue.unconfirmedCount(forEntity: entityId) == 0 else { return }
+        if resolution == .deleteWins {
+            // Exclusão concorrente de outro aparelho prevaleceu (D-36): o registro some aqui também.
+            queue.removeAll(forEntity: entityId)
+            removeEventAndWakes(entityId)
+            return
+        }
+        guard let canonical, let local = events[entityId], canonical.version >= local.version else { return }
+        var merged = canonical
+        merged.syncStatus = .synced
+        merged.deletedAt = nil
+        if merged.kind == .wake { merged.tz = local.tz }
+        events[entityId] = merged
+    }
+
+    // MARK: Resultado do pull
+
+    /// Aplica uma mudança do feed de pull. Idempotente e ordenada por `version` por entidade (ADR-0003).
+    /// Mutação local ainda na fila vence o conteúdo recebido (a intenção do usuário não é sobrescrita; o push a
+    /// reconcilia). Tombstone remove o registro, salvo se há mutação ativa (o push responde `ENTITY_DELETED`).
+    public mutating func applyPulled(_ change: PulledChange) {
+        let id = change.entityId
+        guard let incoming = change.event else {
+            applyTombstone(id)
+            return
+        }
+        let hasMutations = !queue.mutations(forEntity: id).isEmpty
+        if let local = events[id] {
+            guard !hasMutations, local.version <= change.version else { return }
+            var merged = incoming
+            merged.syncStatus = .synced
+            merged.deletedAt = nil
+            // O despertar do contrato não traz `tz`: mantém o local.
+            if merged.kind == .wake { merged.tz = local.tz }
+            events[id] = merged
+        } else {
+            guard !hasMutations else { return }
+            var merged = incoming
+            merged.syncStatus = .synced
+            merged.deletedAt = nil
+            events[id] = merged
+        }
+    }
+
+    private mutating func applyTombstone(_ id: UUID) {
+        let hasActiveMutation = queue.mutations(forEntity: id).contains { $0.state != .rejected }
+        guard !hasActiveMutation else { return }
+        queue.removeAll(forEntity: id)
+        removeEventAndWakes(id)
     }
 
     /// Descarta uma mutação recusada (e as dependentes). Criação nunca aceita some junto com o registro.

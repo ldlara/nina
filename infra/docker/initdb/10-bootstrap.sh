@@ -16,14 +16,14 @@ echo "[nina-init] aplicando 0001_init.sql como ${POSTGRES_USER}"
 psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" -f "$MIGRATION"
 
 echo "[nina-init] concedendo LOGIN aos papéis de aplicação"
-# Senhas passadas como variáveis psql e citadas com :'var' (sem interpolação no shell, sem aparecer em ps).
+# Senhas passadas como variáveis psql e citadas por format(%L) + \gexec (sem interpolação no shell, sem aparecer em ps).
 psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" \
   -v app_pw="$NINA_APP_PASSWORD" \
   -v worker_pw="$NINA_WORKER_PASSWORD" \
   -v config_pw="$NINA_CONFIG_ADMIN_PASSWORD" <<'SQL'
-ALTER ROLE nina_app          WITH LOGIN PASSWORD :'app_pw'    NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
-ALTER ROLE nina_worker       WITH LOGIN PASSWORD :'worker_pw' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
-ALTER ROLE nina_config_admin WITH LOGIN PASSWORD :'config_pw' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+SELECT format('ALTER ROLE nina_app WITH LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS', :'app_pw') \gexec
+SELECT format('ALTER ROLE nina_worker WITH LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS', :'worker_pw') \gexec
+SELECT format('ALTER ROLE nina_config_admin WITH LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS', :'config_pw') \gexec
 REVOKE ALL ON DATABASE nina FROM PUBLIC;
 GRANT CONNECT ON DATABASE nina TO nina_app, nina_worker, nina_config_admin;
 SQL
@@ -34,8 +34,10 @@ if [ -n "${NINA_MASTER_KEY:-}" ]; then
   echo "[nina-init] instalando a chave de assinatura servidor-banco"
   KEY_HEX=$(printf '%s' "$NINA_MASTER_KEY" | base64 -d | od -An -tx1 -v | tr -d ' \n')
   DERIVED_HEX=$(printf 'nina.v1:db-mac' | openssl dgst -sha256 -mac HMAC -macopt "hexkey:${KEY_HEX}" -r | cut -d' ' -f1)
-  psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" -v key_hex="$DERIVED_HEX" \
-    -c "SELECT nina.provision_server_key(decode(:'key_hex', 'hex'))" >/dev/null
+  # O SQL vai pela entrada padrão: `psql -c` NAO interpola variáveis (:'key_hex'), só stdin/-f interpolam.
+  psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" -v key_hex="$DERIVED_HEX" >/dev/null <<'SQL'
+SELECT nina.provision_server_key(decode(:'key_hex', 'hex'));
+SQL
 else
   echo "[nina-init] AVISO: NINA_MASTER_KEY ausente; nina.server_key nao foi provisionada (reauth/codigo de e-mail falham fechado)" >&2
 fi

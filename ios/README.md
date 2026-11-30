@@ -27,7 +27,7 @@ sync: ordem de resolução pelo servidor, `CLIENT_CLOCK_SKEW`, `ENTITY_ID_UNAVAI
 | Mais: cuidadores, aceitar convite, tema (Sistema/Claro/Noite), sair da conta | `Features/More` | UX §8 |
 
 Fora do escopo do IOS-001 (o IOS-002 entregou timer de sono e timeline; o resto continua fora): E5 rotina inicial, E6 primeiro registro guiado,
-agenda/previsão, gráficos, paywall, **motor de sync de rede (`/sync/push`, `/sync/pull`, Onda 5)**, push, exportar/excluir conta, sessões e dispositivos.
+agenda/previsão, gráficos, paywall, motor de sync de rede (`/sync/push`, `/sync/pull`: entregue no IOS-003), push, exportar/excluir conta, sessões e dispositivos.
 
 ## Estrutura
 
@@ -221,6 +221,77 @@ Checklist de comportamento (simulador, sem backend: o stub de sync não faz rede
       "Desfazer" alcançável), Dynamic Type até AX5 (botões da base e chips não truncam; `AdaptiveStack` vira coluna), modo escuro/"Noite", "Reduzir movimento".
 - [ ] Idiomas pt-BR/en/es: textos novos, plurais de "registro(s) aguardando envio", horários no formato do locale.
 - [ ] Inspecionar o SQLite do app (ou `po` no depurador): `CachedMutation` com `sequence` crescente, `CachedEvent.payload` com enums desconhecidos preservados.
+
+## IOS-003: motor de sincronização de rede
+
+**Nada deste item foi compilado nem executado** (não há Xcode nem `swift` no ambiente de desenvolvimento): código e testes XCTest foram escritos
+às cegas. Comece pelo `swift build`/`swift test` abaixo e me mande a saída do primeiro erro.
+
+### O que foi entregue
+
+| Peça | Onde | Notas |
+| --- | --- | --- |
+| Motor `NetworkSyncEngine` (actor, rodada única por vez) | `NinaCore/Tracking/Sync/NetworkSyncEngine.swift` | push em lotes de até 50 (ordem da fila), depois pull por cursor opaco de cada bebê |
+| DTOs de pull/push e mapeamento para `TrackedEvent` | `Sync/SyncWire.swift`, `Sync/SyncEntities.swift` | tolerante: campo/tipo/op desconhecido não derruba a resposta |
+| Aplicação de pull e de `entity` canônica | `TrackingState.applyPulled` / `reconcile`, `TrackingStore` (+ `InMemory` e `SwiftDataTrackingStore`) | cursor gravado na mesma operação das mudanças; `CachedSyncCursor` no SwiftData |
+| Gatilhos e agendamento | `Sync/SyncCoordinator.swift` (+ `CoordinatedSyncEngine`) | escrita, abrir/voltar ao app, rede (`NWPathMonitor`), alarme para backoff/`Retry-After`/janela "Desfazer" |
+| Segundo plano | `App/Nina/Support/BackgroundSync.swift`, `project.yml` | `BGAppRefreshTask` `app.nina.Nina.sync`, `UIBackgroundModes: fetch` |
+| `Retry-After` | `APIClient` | o cabeçalho vira `Problem.retryAfterSeconds` (também em 429 sem corpo) |
+
+### Semântica (igual à do contrato/ADR-0003)
+
+- `APPLIED`/`DUPLICATE`: sai da fila; versão canônica gravada; `entity` canônica (conflito `MERGED`/`LWW_*`) substitui o registro **só se não restam mutações dele na fila**; `DELETE_WINS` remove o registro.
+- `REJECTED` `retryable=false`: fica visível como rejeitada (nunca sai em silêncio); `retryable=true` (`TRANSIENT`): backoff exponencial (2 s, 4 s... teto 300 s, jitter de +-20% no app) e a rodada para de enviar.
+- `ACCESS_REVOKED` (por mutação ou `403` no pull): apaga eventos, fila e cursor do bebê e avisa a interface (lista de bebês recarrega). Aviso uma vez por rodada.
+- Pull: mutação local pendente vence o conteúdo recebido; tombstone remove, salvo mutação ativa (o push recebe `ENTITY_DELETED`). Entidades `BABY`, `SLEEP_PREFERENCES` e `SLEEP_PREDICTION` do feed são ignoradas (bebê vem do `BabyRepository`).
+- `410 SYNC_CURSOR_EXPIRED`: descarta o estado sincronizado do bebê **preservando registros com mutação na fila**, refaz o snapshot e reenvia as pendentes. Um 410 repetido na mesma rodada vira falha.
+- `429`: respeita `Retry-After` (1 s a 24 h), grava `nextAttemptAt` na fila (sobrevive a reinício) e não faz nenhuma requisição até lá.
+- `413`/`400` no lote: divide ao meio até isolar; uma mutação sozinha recusada vira `rejected`. Mais de 3 recusas por `400` numa rodada paradas como falha (suspeita de erro sistêmico, ex.: `device_id`).
+- Rede ausente: `recoverInFlight` sem penalidade; reinício: o que estava "em voo" volta a `pending` na primeira rodada e é reenviado com o **mesmo** `mutation_id` (servidor responde `DUPLICATE`).
+- `CLIENT_CLOCK_SKEW`: aviso discreto (`sync.clock_skew`) na tela Hoje.
+
+### Desvios, decisões e limites (confirmar)
+
+1. O contrato não define o `tz` de `WAKE_EVENT`: o despertar puxado usa `"UTC"` (nunca é exibido); se já existe localmente, mantém o fuso local.
+2. `404` no pull ignora o bebê (não apaga nada); só `403 ACCESS_REVOKED` apaga dados.
+3. No `410` o estado sincronizado é apagado **antes** do snapshot chegar (simples e robusto a queda no meio); até terminar, o app mostra menos registros. Alternativa (marcar e varrer no fim) fica para se incomodar.
+4. A tarefa de fundo roda o coordenador na main actor; o iOS pode atrasar ou nunca executar `BGAppRefreshTask`: por isso ela nunca é a única via.
+5. Mudança de esquema SwiftData: novo `@Model` `CachedSyncCursor` (migração leve; o app ainda não foi publicado).
+6. Autor local (`created_by`) é substituído pelo do servidor no pull/`entity`.
+
+### Comandos
+
+```bash
+cd ios/Packages/NinaCore
+swift build 2>&1 | head -80
+swift test --filter SyncEngineTests      # push/duplicata/rejeição/TRANSIENT/conflito/pull/410/403/429/reinício/dois aparelhos
+swift test --filter SyncSupportTests     # DTOs, regras puras, Retry-After, coordenador
+swift test 2>&1 | tail -80
+cd .. && xcodegen generate
+xcodebuild test -project Nina.xcodeproj -scheme Nina -destination 'platform=iOS Simulator,name=iPhone 15' \
+  -only-testing:NinaTests/SwiftDataTrackingStoreTests -only-testing:NinaTests/TrackingLocalizationTests
+```
+
+Maior risco de compilação: `actor NetworkSyncEngine` (`Task` criada dentro do actor, `inout Report` atravessando `async`), `@Observable @MainActor SyncCoordinator` conformando via
+`CoordinatedSyncEngine`, closures `[weak coordinator]` em `AppContainer.init`, `SyncCoordinator.onAccessRevoked` (`@MainActor` closure atribuída), e os testes com `FakeSyncServer`
+(`[String: Any]`, tupla destruturada em `sorted().map`). Também: o `StubURLProtocol` precisa ser usado só por um teste por vez (servidor global; XCTest roda classes em série).
+Itens do SwiftData (`#Predicate` em `CachedSyncCursor`, `applyPulled`) só rodam no alvo do app: **não há testes SwiftData novos** para `applyPulled`/`resetSyncedState`/cursor
+(a lógica pura é coberta no `InMemoryTrackingStore`); vale adicionar em `SwiftDataTrackingStoreTests` após compilar.
+
+### Checklist no Mac (precisa de backend ou do servidor local do repositório)
+
+- [ ] Login em dois aparelhos/simuladores (mesmo bebê): registrar fralda em A aparece em B em segundos ao reabrir/voltar ao primeiro plano; editar a mesma observação nos dois offline e reconectar converge para o mesmo texto.
+- [ ] Modo avião: registrar 3 eventos, matar o app, reabrir ainda offline (3 aguardando); desligar o modo avião: o indicador passa por "Sincronizando" e some a contagem **sem tocar em nada** (gatilho de rede).
+- [ ] Matar o app durante o envio (depurador, ponto de parada após `markInFlight`): ao reabrir o evento não duplica no servidor/outro aparelho.
+- [ ] Excluir um registro e tocar "Desfazer" em 8 s: nada foi enviado; sem desfazer, o DELETE sai após 8 s sem novo toque (alarme do coordenador).
+- [ ] Excluir em A: some em B no próximo sync (tombstone). Excluir sono com despertares: despertares somem também.
+- [ ] Revogar o vínculo do cuidador no servidor: no próximo sync o bebê some do aparelho (eventos e pendências) e a lista de bebês atualiza.
+- [ ] Forçar `429` (limite baixo no servidor/proxy): "Tentar agora" repetido não gera rajada de requisições (ver Proxy/Charles) e respeita o `Retry-After`.
+- [ ] Aparelho parado > 90 dias (simular apagando o cursor no servidor ou alterando o segredo do cursor): snapshot é refeito, pendências ainda saem.
+- [ ] Relógio do aparelho 2 dias adiantado: aviso `sync.clock_skew` aparece (pt-BR, en, es) e o registro é enviado mesmo assim.
+- [ ] Segundo plano: Xcode > Debug > Simulate Background Fetch (ou `e -l objc -- (void)[[BGTaskScheduler sharedScheduler] _simulateLaunchForTaskWithIdentifier:@"app.nina.Nina.sync"]`) executa uma rodada sem travar; desligar "Atualização em segundo plano" não quebra o app.
+- [ ] Logout e novo login com outra conta: nenhum cursor/evento da conta anterior sobra (o cursor mora no mesmo banco e é apagado junto).
+- [ ] Sem log de dados do bebê/tokens no console durante o sync.
 
 ## Decisões
 

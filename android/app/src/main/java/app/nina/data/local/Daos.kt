@@ -20,6 +20,10 @@ abstract class BabyDao {
     @Query("SELECT * FROM baby WHERE id = :id")
     abstract suspend fun get(id: String): BabyEntity?
 
+    /** Bebês deste aparelho: os que o motor de sync puxa. */
+    @Query("SELECT id FROM baby ORDER BY createdAt ASC")
+    abstract suspend fun ids(): List<String>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     abstract suspend fun upsert(baby: BabyEntity)
 
@@ -68,8 +72,8 @@ abstract class MembershipDao {
 }
 
 @Database(
-    entities = [BabyEntity::class, MembershipEntity::class, EventEntity::class, MutationEntity::class],
-    version = 2,
+    entities = [BabyEntity::class, MembershipEntity::class, EventEntity::class, MutationEntity::class, SyncCursorEntity::class],
+    version = 3,
     exportSchema = true,
 )
 abstract class NinaDatabase : RoomDatabase() {
@@ -77,4 +81,5 @@ abstract class NinaDatabase : RoomDatabase() {
     abstract fun membershipDao(): MembershipDao
     abstract fun trackingDao(): TrackingDao
     abstract fun mutationDao(): MutationDao
+    abstract fun syncCursorDao(): SyncCursorDao
 }

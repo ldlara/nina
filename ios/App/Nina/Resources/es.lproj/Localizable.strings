@@ -319,6 +319,7 @@
 "summary.pumpings %lld" = "Extracciones %lld";
 "summary.sleep %@ %lld" = "Sueño %@ · Siestas %lld";
 "sync.all_synced" = "Todo sincronizado";
+"sync.clock_skew" = "El reloj de este dispositivo parece incorrecto. Ajusta la fecha y la hora para que los registros queden en el orden correcto.";
 "sync.discard_rejected" = "Descartar no enviados";
 "sync.error_since %@" = "No pudimos sincronizar desde las %@. Tus datos están seguros en este dispositivo.";
 "sync.offline" = "Sin conexión. Tus registros se guardan en este dispositivo.";

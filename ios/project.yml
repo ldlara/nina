@@ -53,6 +53,9 @@ targets:
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         ITSAppUsesNonExemptEncryption: false
+        # IOS-003: sync oportunista em segundo plano (BGAppRefreshTask). O identificador é o de `BackgroundSync`.
+        UIBackgroundModes: [fetch]
+        BGTaskSchedulerPermittedIdentifiers: [app.nina.Nina.sync]
         NinaAPIBaseURL: $(API_BASE_URL)
         CFBundleURLTypes:
           - CFBundleURLName: app.nina.invite

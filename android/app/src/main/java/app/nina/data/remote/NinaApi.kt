@@ -14,6 +14,8 @@ import app.nina.data.remote.dto.LegalDocumentListDto
 import app.nina.data.remote.dto.LoginRequestDto
 import app.nina.data.remote.dto.MembershipDto
 import app.nina.data.remote.dto.MembershipListDto
+import app.nina.data.remote.dto.PullResponseDto
+import app.nina.data.remote.dto.PushResponseDto
 import app.nina.data.remote.dto.RefreshRequestDto
 import app.nina.data.remote.dto.ReferenceDataDto
 import app.nina.data.remote.dto.RegisterRequestDto
@@ -31,6 +33,8 @@ import retrofit2.http.Headers
 import retrofit2.http.PATCH
 import retrofit2.http.POST
 import retrofit2.http.Path
+import retrofit2.http.Query
+import kotlinx.serialization.json.JsonObject
 
 /** Cabeçalho interno (removido antes do envio) que marca endpoints `security: []` do contrato. */
 const val NO_AUTH_HEADER = "X-Nina-No-Auth"
@@ -145,4 +149,16 @@ interface NinaApi {
     // ---- Referência
     @GET("reference-data")
     suspend fun referenceData(): ReferenceDataDto
+
+    // ---- Sync (contrato 1.0.1). Corpo do push montado por [app.nina.data.sync.MutationWire].
+    @POST("sync/push")
+    suspend fun pushMutations(@Body body: JsonObject): PushResponseDto
+
+    /** Sem [cursor]: snapshot completo; com ele: delta. O cursor é opaco. */
+    @GET("sync/pull")
+    suspend fun pullChanges(
+        @Query("baby_id") babyId: String,
+        @Query("cursor") cursor: String?,
+        @Query("limit") limit: Int? = null,
+    ): PullResponseDto
 }

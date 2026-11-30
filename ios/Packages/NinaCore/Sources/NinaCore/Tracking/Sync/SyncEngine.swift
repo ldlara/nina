@@ -1,22 +1,41 @@
 import Foundation
 
 public enum SyncOutcome: Equatable, Sendable {
-    /// A Onda 5 (motor de sync de rede) ainda não existe: nada foi enviado nem recebido.
+    /// Motor de rede ausente (stub): nada foi enviado nem recebido.
     case notImplemented
+    /// Push e pull concluídos. `sent` = mutações que o servidor aplicou (`APPLIED`/`DUPLICATE`) nesta rodada.
+    /// Pendências em espera (backoff, `Retry-After`) continuam na fila: ver `SyncEngine.nextScheduledAttempt`.
     case completed(sent: Int)
     case offline
+    /// Sem sessão (nunca entrou, ou a sessão foi revogada): nada a fazer até novo login. Não é falha de sync.
+    case signedOut
+    /// `429`: não tentar de novo antes de `retryAfter` segundos.
+    case rateLimited(retryAfter: TimeInterval)
     case failed(UserMessage)
 }
 
-/// Motor de sincronização (push/pull). **Fora do escopo do IOS-002:** só o contrato e um stub. A implementação
-/// real (Onda 5) deve: reabrir a fila (`recoverInFlight`), enviar `nextBatch` em ordem, aplicar o resultado com
-/// `TrackingStore.apply`, tratar `429`/`Retry-After`, fazer pull por cursor opaco (snapshot/delta/tombstone),
-/// `410 SYNC_CURSOR_EXPIRED` (preservar a fila e refazer o snapshot) e `403 ACCESS_REVOKED` (apagar o bebê).
-public protocol SyncEngine: Sendable {
-    func syncNow(babyId: UUID?) async -> SyncOutcome
+/// Fatos que o motor avisa fora do resultado da rodada (a interface decide como mostrar).
+public enum SyncEngineEvent: Equatable, Sendable {
+    /// O vínculo com o bebê foi revogado (`403 ACCESS_REVOKED` ou mutação rejeitada com esse código): os dados
+    /// locais do bebê e a fila dele já foram apagados.
+    case accessRevoked(babyId: UUID)
+    /// O relógio do aparelho está fora da tolerância do servidor (`CLIENT_CLOCK_SKEW`, UX 4.13).
+    case clockSkew(seconds: Int?)
 }
 
-/// Implementação provisória: não faz rede. Mantém o app funcional (tudo fica "aguardando envio").
+/// Motor de sincronização (push/pull). Implementação real: `NetworkSyncEngine`.
+public protocol SyncEngine: Sendable {
+    /// Uma rodada: envia a fila (`nil` = de todos os bebês) e puxa as mudanças. Chamadas concorrentes se unem.
+    func syncNow(babyId: UUID?) async -> SyncOutcome
+    /// Próximo horário futuro em que vale rodar de novo (backoff/`Retry-After`/janela de "Desfazer").
+    func nextScheduledAttempt() async -> Date?
+}
+
+public extension SyncEngine {
+    func nextScheduledAttempt() async -> Date? { nil }
+}
+
+/// Implementação sem rede, para previews e testes: tudo fica "aguardando envio".
 public struct StubSyncEngine: SyncEngine {
     public init() {}
     public func syncNow(babyId: UUID?) async -> SyncOutcome { .notImplemented }

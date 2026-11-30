@@ -9,7 +9,7 @@ import java.time.Duration
 import java.time.Instant
 
 /**
- * Implementação **stub** do [SyncEngine]: o motor de rede é da Onda 5. Não envia nada, não altera a fila e
+ * Implementação **stub** do [SyncEngine] (testes de UI; o app usa o `NetworkSyncEngine`). Não envia nada, não altera a fila e
  * responde honestamente [SyncRunResult.NotAvailable]; os registros continuam seguros no aparelho.
  */
 class StubSyncEngine : SyncEngine {
@@ -17,6 +17,7 @@ class StubSyncEngine : SyncEngine {
     override val status: StateFlow<SyncStatus> = _status.asStateFlow()
     override fun requestSync() = Unit
     override suspend fun syncNow(): SyncRunResult = SyncRunResult.NotAvailable
+    override suspend fun runScheduled(): SyncRunResult = SyncRunResult.NotAvailable
 }
 
 /** Backoff exponencial para reenvio (5 s, 10 s, 20 s... teto 15 min); respeita `Retry-After` quando houver. */

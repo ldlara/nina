@@ -80,6 +80,15 @@ interface TrackingDao {
     @Query("DELETE FROM tracking_event WHERE id = :id")
     suspend fun hardDelete(id: String)
 
+    @Query("SELECT id FROM tracking_event WHERE babyId = :babyId")
+    suspend fun idsForBaby(babyId: String): List<String>
+
+    @Query("DELETE FROM tracking_event WHERE id IN (:ids)")
+    suspend fun deleteByIds(ids: List<String>)
+
+    @Query("DELETE FROM tracking_event WHERE babyId = :babyId")
+    suspend fun deleteForBaby(babyId: String)
+
     @Query("UPDATE tracking_event SET deleted = 1, syncState = 'PENDING', updatedAt = :now WHERE id = :id")
     suspend fun markDeleted(id: String, now: Long)
 
@@ -141,6 +150,9 @@ interface MutationDao {
     @Query("DELETE FROM sync_mutation WHERE entityId = :entityId")
     suspend fun deleteForEntity(entityId: String)
 
+    @Query("DELETE FROM sync_mutation WHERE babyId = :babyId")
+    suspend fun deleteForBaby(babyId: String)
+
     @Query("SELECT COUNT(*) FROM sync_mutation WHERE entityId = :entityId AND status != 'REJECTED'")
     suspend fun countActiveForEntity(entityId: String): Int
 
@@ -160,9 +172,24 @@ interface MutationDao {
     @Query("UPDATE sync_mutation SET status = 'PENDING' WHERE status = 'IN_FLIGHT'")
     suspend fun releaseInFlight()
 
-    @Query("UPDATE sync_mutation SET status = 'PENDING', nextAttemptAt = 0 WHERE status = 'RETRY'")
+    @Query("UPDATE sync_mutation SET status = 'PENDING', nextAttemptAt = 0 WHERE status IN ('RETRY', 'PENDING')")
     suspend fun retryNow()
 
     @Query("DELETE FROM sync_mutation")
+    suspend fun deleteAll()
+}
+
+@Dao
+interface SyncCursorDao {
+    @Query("SELECT * FROM sync_cursor WHERE babyId = :babyId")
+    suspend fun get(babyId: String): SyncCursorEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(cursor: SyncCursorEntity)
+
+    @Query("DELETE FROM sync_cursor WHERE babyId = :babyId")
+    suspend fun delete(babyId: String)
+
+    @Query("DELETE FROM sync_cursor")
     suspend fun deleteAll()
 }

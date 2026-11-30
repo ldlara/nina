@@ -5,6 +5,8 @@ import androidx.sqlite.db.SupportSQLiteOpenHelper
 import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.core.app.ApplicationProvider
 import app.nina.data.local.MIGRATION_1_2
+import app.nina.data.local.MIGRATION_2_3
+import app.nina.data.local.SyncCursorEntity
 import app.nina.data.local.NinaDatabase
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -32,9 +34,11 @@ class MigrationTest {
             .create(SupportSQLiteOpenHelper.Configuration.builder(context).name("mig.db").callback(callback).build())
             .writableDatabase.close()
 
-        val db = Room.databaseBuilder(context, NinaDatabase::class.java, "mig.db").addMigrations(MIGRATION_1_2).allowMainThreadQueries().build()
+        val db = Room.databaseBuilder(context, NinaDatabase::class.java, "mig.db").addMigrations(MIGRATION_1_2, MIGRATION_2_3).allowMainThreadQueries().build()
         assertEquals("Lia", db.babyDao().get("b1")!!.displayName)
         assertEquals(0, db.mutationDao().all().size)
+        db.syncCursorDao().upsert(SyncCursorEntity("b1", "D1", 1))
+        assertEquals("D1", db.syncCursorDao().get("b1")!!.cursor)
         db.close()
     }
 }

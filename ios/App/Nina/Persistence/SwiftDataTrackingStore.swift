@@ -62,6 +62,19 @@ final class CachedMutation {
     }
 }
 
+/// Cursor opaco do `GET /sync/pull` por bebê. Vive no mesmo banco dos eventos de propósito: apagar os eventos
+/// (logout, acesso revogado, resync) apaga o cursor junto, nunca sobra um cursor sem os dados que ele cobre.
+@Model
+final class CachedSyncCursor {
+    @Attribute(.unique) var babyId: UUID
+    var cursor: String
+
+    init(babyId: UUID, cursor: String) {
+        self.babyId = babyId
+        self.cursor = cursor
+    }
+}
+
 /// `TrackingStore` em SwiftData. A semântica (fila, tombstones, resultados do push) é a de `TrackingState`/
 /// `MutationQueueState` do NinaCore, já coberta por testes: cada operação composta carrega as linhas necessárias,
 /// aplica a operação pura e grava só a diferença **em um único `save()`** (evento + mutação atômicos).
@@ -161,13 +174,61 @@ actor SwiftDataTrackingStore: TrackingStore {
         try loadQueue().unconfirmedCount(forEntity: entityId)
     }
 
+    func nextAttemptDate(babyId: UUID?) async throws -> Date? {
+        try loadQueue().nextAttemptDate(babyId: babyId)
+    }
+
+    // MARK: Pull
+
+    func syncCursor(babyId: UUID) async throws -> String? {
+        try fetchCursor(babyId: babyId)?.cursor
+    }
+
+    /// Aplica as mudanças da página e grava o cursor em um único `save()` (queda no meio não deixa cursor à frente
+    /// dos dados; e reaplicar a página é idempotente por `version`).
+    func applyPulled(_ changes: [PulledChange], babyId: UUID, cursor: String?) async throws {
+        let before = TrackingState(events: try loadEvents(ids: changes.map(\.entityId)), queue: try loadQueue())
+        var state = before
+        for change in changes { state.applyPulled(change) }
+        do {
+            try persist(state.changes(from: before))
+            if let cursor {
+                if let row = try fetchCursor(babyId: babyId) {
+                    row.cursor = cursor
+                } else {
+                    modelContext.insert(CachedSyncCursor(babyId: babyId, cursor: cursor))
+                }
+            }
+            try modelContext.save()
+        } catch {
+            modelContext.rollback()
+            throw error
+        }
+    }
+
+    /// `410`: apaga o estado sincronizado do bebê e o cursor, **mantendo** os registros que ainda têm mutação na fila.
+    func resetSyncedState(babyId: UUID) async throws {
+        let keep = Set(try loadQueue().mutations.map(\.entityId))
+        let rows = try modelContext.fetch(FetchDescriptor<CachedEvent>(predicate: #Predicate { $0.babyId == babyId }))
+        do {
+            for row in rows where !keep.contains(row.id) { modelContext.delete(row) }
+            if let cursor = try fetchCursor(babyId: babyId) { modelContext.delete(cursor) }
+            try modelContext.save()
+        } catch {
+            modelContext.rollback()
+            throw error
+        }
+    }
+
     func clear(babyId: UUID?) async throws {
         if let babyId {
             try modelContext.delete(model: CachedEvent.self, where: #Predicate { $0.babyId == babyId })
             try modelContext.delete(model: CachedMutation.self, where: #Predicate { $0.babyId == babyId })
+            try modelContext.delete(model: CachedSyncCursor.self, where: #Predicate { $0.babyId == babyId })
         } else {
             try modelContext.delete(model: CachedEvent.self)
             try modelContext.delete(model: CachedMutation.self)
+            try modelContext.delete(model: CachedSyncCursor.self)
         }
         try modelContext.save()
     }
@@ -176,6 +237,26 @@ actor SwiftDataTrackingStore: TrackingStore {
 
     private func fetchRow(id: UUID) throws -> CachedEvent? {
         try modelContext.fetch(FetchDescriptor<CachedEvent>(predicate: #Predicate { $0.id == id })).first
+    }
+
+    private func fetchCursor(babyId: UUID) throws -> CachedSyncCursor? {
+        try modelContext.fetch(FetchDescriptor<CachedSyncCursor>(predicate: #Predicate { $0.babyId == babyId })).first
+    }
+
+    /// Carrega os eventos citados (e, para sonos, os despertares) como mapa por id.
+    private func loadEvents(ids: [UUID]) throws -> [UUID: TrackedEvent] {
+        var events: [UUID: TrackedEvent] = [:]
+        for id in ids {
+            guard let event = try fetchEvent(id: id) else { continue }
+            events[id] = event
+            if event.kind == .sleep {
+                let target: UUID? = id
+                let wakes = try modelContext.fetch(FetchDescriptor<CachedEvent>(
+                    predicate: #Predicate { $0.sleepSessionId == target }))
+                for wake in try decode(wakes) { events[wake.id] = wake }
+            }
+        }
+        return events
     }
 
     private func fetchEvent(id: UUID) throws -> TrackedEvent? {
@@ -198,18 +279,7 @@ actor SwiftDataTrackingStore: TrackingStore {
 
     /// Carrega os eventos citados (e, para sonos, os despertares), roda a operação pura e grava a diferença.
     private func transact<Result>(eventIds: [UUID], _ body: (inout TrackingState) -> Result) throws -> Result {
-        var events: [UUID: TrackedEvent] = [:]
-        for id in eventIds {
-            if let event = try fetchEvent(id: id) {
-                events[id] = event
-                if event.kind == .sleep {
-                    let target: UUID? = id
-                    let wakes = try modelContext.fetch(FetchDescriptor<CachedEvent>(
-                        predicate: #Predicate { $0.sleepSessionId == target }))
-                    for wake in try decode(wakes) { events[wake.id] = wake }
-                }
-            }
-        }
+        let events = try loadEvents(ids: eventIds)
         let before = TrackingState(events: events, queue: try loadQueue())
         var state = before
         let result = body(&state)

@@ -30,3 +30,10 @@ val MIGRATION_1_2 = object : Migration(1, 2) {
         db.execSQL("CREATE INDEX IF NOT EXISTS `index_sync_mutation_status_seq` ON `sync_mutation` (`status`, `seq`)")
     }
 }
+
+/** v2 -> v3: cursor do pull por bebê (AND-003). Só acrescenta uma tabela; fila e registros ficam intactos. */
+val MIGRATION_2_3 = object : Migration(2, 3) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS `sync_cursor` (`babyId` TEXT NOT NULL, `cursor` TEXT NOT NULL, `updatedAt` INTEGER NOT NULL, PRIMARY KEY(`babyId`))")
+    }
+}

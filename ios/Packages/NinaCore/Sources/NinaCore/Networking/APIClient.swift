@@ -77,7 +77,8 @@ public actor APIClient: APIClientProtocol {
         if endpoint.requiresAuth {
             accessToken = try await validAccessToken()
         }
-        let (data, status) = try await execute(endpoint, accessToken: accessToken)
+        let first = try await execute(endpoint, accessToken: accessToken)
+        let (data, status) = (first.data, first.status)
         if (200..<300).contains(status) { return data }
 
         let problem = decodeProblem(data, status: status)
@@ -88,18 +89,26 @@ public actor APIClient: APIClientProtocol {
             }
             // Token expirado (ou 401 sem código conhecido): renova uma vez e repete.
             let renewed = try await refreshSession(replacing: accessToken)
-            let (retryData, retryStatus) = try await execute(endpoint, accessToken: renewed.accessToken)
-            if (200..<300).contains(retryStatus) { return retryData }
-            throw makeError(data: retryData, status: retryStatus)
+            let retried = try await execute(endpoint, accessToken: renewed.accessToken)
+            if (200..<300).contains(retried.status) { return retried.data }
+            throw makeError(data: retried.data, status: retried.status, retryAfter: retried.retryAfter)
         }
-        throw makeError(data: data, status: status)
+        throw makeError(data: data, status: status, retryAfter: first.retryAfter)
     }
 
-    private func execute(_ endpoint: Endpoint, accessToken: String?) async throws -> (Data, Int) {
+    /// Resposta crua: corpo, status e o `Retry-After` (segundos) quando o servidor o enviou (429, SEC-040).
+    private struct RawResponse {
+        var data: Data
+        var status: Int
+        var retryAfter: TimeInterval?
+    }
+
+    private func execute(_ endpoint: Endpoint, accessToken: String?) async throws -> RawResponse {
         let request = try buildRequest(endpoint, accessToken: accessToken)
         do {
             let (data, response) = try await transport.send(request)
-            return (data, response.statusCode)
+            return RawResponse(data: data, status: response.statusCode,
+                               retryAfter: Self.retryAfter(from: response, now: now()))
         } catch let error as URLError {
             throw APIError.network(error)
         } catch let error as APIError {
@@ -140,11 +149,31 @@ public actor APIClient: APIClientProtocol {
         return try? decoder.decode(Problem.self, from: data)
     }
 
-    private func makeError(data: Data, status: Int) -> APIError {
-        if let problem = decodeProblem(data, status: status) {
+    private func makeError(data: Data, status: Int, retryAfter: TimeInterval? = nil) -> APIError {
+        let seconds = retryAfter.map { Int($0.rounded(.up)) }
+        if var problem = decodeProblem(data, status: status) {
+            // O cabeçalho `Retry-After` é a fonte (o corpo, quando traz, repete o valor).
+            if let seconds { problem.retryAfterSeconds = seconds }
             return .problem(problem, httpStatus: status)
         }
+        if status == 429 {
+            // 429 sem corpo `problem+json` (ex.: proxy): ainda assim carrega o `Retry-After`.
+            return .problem(Problem(code: ProblemCode.rateLimited, status: 429, retryAfterSeconds: seconds), httpStatus: 429)
+        }
         return .unexpectedStatus(status)
+    }
+
+    /// `Retry-After` em segundos ou como data HTTP (RFC 7231). Valor inválido ou negativo é ignorado.
+    static func retryAfter(from response: HTTPURLResponse, now: Date) -> TimeInterval? {
+        guard let raw = response.value(forHTTPHeaderField: "Retry-After")?.trimmingCharacters(in: .whitespaces),
+              !raw.isEmpty else { return nil }
+        if let seconds = Double(raw) { return seconds >= 0 ? seconds : nil }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "GMT")
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        guard let date = formatter.date(from: raw) else { return nil }
+        return max(0, date.timeIntervalSince(now))
     }
 
     // MARK: - Sessão
@@ -179,9 +208,10 @@ public actor APIClient: APIClientProtocol {
         let device = deviceProvider.deviceInfo()
         let body = RefreshRequest(refreshToken: current.refreshToken, deviceId: device.deviceId)
         let endpoint = try Endpoint.json(.post, "/auth/refresh", body: body, requiresAuth: false)
-        let (data, status) = try await execute(endpoint, accessToken: nil)
+        let raw = try await execute(endpoint, accessToken: nil)
+        let (data, status) = (raw.data, raw.status)
         guard (200..<300).contains(status) else {
-            let error = makeError(data: data, status: status)
+            let error = makeError(data: data, status: status, retryAfter: raw.retryAfter)
             if status == 401 || status == 400 {
                 // Refresh recusado: sessão encerrada. Tokens saem do Keychain; dados locais permanecem.
                 endSession(.revoked)

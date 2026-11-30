@@ -1,0 +1,8 @@
+# Mantém as imagens base fixadas por digest (SR-017) atualizadas: o Trivy do CI barra CVEs novas do runtime .NET.
+version: 2
+updates:
+  - package-ecosystem: docker
+    directory: /infra/docker
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 2

@@ -97,20 +97,33 @@ sealed interface SyncRunResult {
     data object Done : SyncRunResult
     data object Offline : SyncRunResult
 
-    /** O motor real ainda não existe (Onda 5). A UI informa que os dados estão salvos neste aparelho. */
+    /** Só o [StubSyncEngine] responde isto: a UI informa que os dados estão salvos neste aparelho. */
     data object NotAvailable : SyncRunResult
     data class Failed(val code: String?) : SyncRunResult
 }
 
-/** Contrato do motor de sync de rede. A implementação real é da Onda 5; aqui há [StubSyncEngine]. */
+/** Contrato do motor de sync de rede. A implementação real é `app.nina.data.sync.NetworkSyncEngine`; [StubSyncEngine] fica para testes de UI. */
 interface SyncEngine {
     val status: StateFlow<SyncStatus>
 
     /** Pede uma rodada assim que possível (não bloqueia; chamada após cada escrita local). */
     fun requestSync()
 
-    /** Tenta agora ("Tentar agora"). */
+    /** Tenta agora ("Tentar agora"): zera o backoff dos itens em espera. */
     suspend fun syncNow(): SyncRunResult
+
+    /** Rodada automática (WorkManager): respeita o backoff por item e o `Retry-After`; não zera esperas. */
+    suspend fun runScheduled(): SyncRunResult
+}
+
+/** Acorda o motor mesmo com o processo morto (WorkManager no Android). Falso nos testes. */
+interface SyncScheduler {
+    /** Garante **um** trabalho agendado, para daqui a [delay] (com rede). Idempotente. */
+    fun ensureScheduled(delay: java.time.Duration)
+
+    object None : SyncScheduler {
+        override fun ensureScheduled(delay: java.time.Duration) = Unit
+    }
 }
 
 /** Conectividade do aparelho (indicador offline). */
