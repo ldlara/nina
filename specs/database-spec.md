@@ -164,6 +164,15 @@ Tudo em tabelas, editável sem deploy, por `nina_config_admin`, e **toda altera�
 | `audit.retention_months` / `audit.critical_retention_months` | int | `12` / `60` | idade mínima para purgar auditoria comum / encadeada. **Pisos fixos 12 e 60**: a validação recusa valores menores e a função usa `greatest(param, piso)` (SR-005). Validar DJ-06 |
 | `consent.retention_months` | int | `60` | idade mínima para purgar consentimento **substituído**; piso fixo 60 (DJ-06) |
 | `erasure_ledger.retention_days` | int | `90` | retenção do ledger de exclusões (≥ ciclo de backup de 35 dias; validado 35..3650) |
+| `limits.sync_max_clock_skew_seconds` | int | `86400` | **[BE-005b]** tolerância de relógio do cliente no sync (validado 0..604800); lido pelo Tracking e publicado em `GET /reference-data` |
+| `limits.sync_max_events_per_baby_per_day` / `limits.sync_max_entities_per_baby` | int | `20000` / `250000` | **[BE-005b]** cota diária de mutações e teto de entidades vivas por bebê (validado 1..100000000) |
+| `limits.bottle_volume_ml_max` / `limits.pumping_volume_ml_max` | int | `500` / `500` | **[BE-005b]** volume máximo (mL), **provisório (D-22 em aberto)**; validado 1..5000 (o CHECK do banco é 5000) |
+| `limits.aggregates_min_days_required` | int | `3` | **[BE-005b]** dias com dados para `/aggregates` semanal/mensal (validado 1..31) |
+| `privacy.request_ack_hours` | int | `48` | **[BE-005b]** meta de confirmação de requisição de privacidade (validado 1..720; DJ-07) |
+| `reference.version` | string | `"2026.10.1"` | **[BE-005b]** versão dos catálogos de `GET /reference-data` |
+| `reference.diaper_types` / `.feeding_types` / `.milk_types` / `.sleep_methods` | json | listas do contrato | **[BE-005b]** catálogos publicados (lista não vazia de textos 1..40). A aceitação de um valor novo continua nos CHECKs das tabelas |
+
+**Flags do módulo de sono (BE-005b)**: `feature_flag` `sleep.predictions` e `sleep.preferences`, semeadas `OPEN` (o contrato 1.0.1 não prevê erro de plano nessas rotas e o produto ainda não definiu o que é premium); a API consulta `nina.my_has_feature` e responde `403 FLAG_OFF`/`PREMIUM_REQUIRED` quando bloqueada. Para restringir: `UPDATE ... status = 'GATED'` + `plan_feature`.
 
 O trigger `validate_app_parameter` rejeita valores inválidos dessas chaves (SQLSTATE `23514`; inclui valores de política em minúsculas, número fracionário/negativo e tipo errado), então uma edição errada nunca chega à produção. A chave de exclusão manteve o nome `privacy.owner_deletion_policy` (já existente); só o padrão mudou de `block` para `cascade`. As tabelas de referência do motor de sono (ADR-0004) continuam fora do seed.
 - `subscription`: por família; `UNIQUE(store, original_transaction_ref)` (INV-26: restaurar reaproveita a assinatura). Sem dados de pagamento. Estados do domínio-model.
