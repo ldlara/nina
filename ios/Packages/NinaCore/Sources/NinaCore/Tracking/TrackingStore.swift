@@ -31,7 +31,19 @@ public protocol TrackingStore: Sendable {
     /// Quantas mutações não recusadas a entidade tem na fila (base do próximo `base_version`).
     func unconfirmedCount(forEntity entityId: UUID) async throws -> Int
 
-    /// Apaga eventos e fila (logout explícito, acesso revogado, resync). `nil` = tudo.
+    /// Menor horário em que uma pendente volta a ser elegível (backoff/`Retry-After`).
+    func nextAttemptDate(babyId: UUID?) async throws -> Date?
+
+    // Pull (Onda 5)
+    /// Cursor opaco do último pull aplicado do bebê (`nil` = ainda sem snapshot).
+    func syncCursor(babyId: UUID) async throws -> String?
+    /// Aplica uma página do feed e grava o cursor **na mesma operação** (idempotente por `version`).
+    func applyPulled(_ changes: [PulledChange], babyId: UUID, cursor: String?) async throws
+    /// `410 SYNC_CURSOR_EXPIRED`: descarta o estado sincronizado do bebê e o cursor, **preservando** os registros
+    /// que ainda têm mutação na fila (a intenção local). O próximo pull sem cursor traz o snapshot.
+    func resetSyncedState(babyId: UUID) async throws
+
+    /// Apaga eventos, fila e cursores (logout explícito, acesso revogado). `nil` = tudo.
     func clear(babyId: UUID?) async throws
 }
 
@@ -53,6 +65,7 @@ extension Array where Element == TrackedEvent {
 
 public actor InMemoryTrackingStore: TrackingStore {
     private var state: TrackingState
+    private var cursors: [UUID: String] = [:]
 
     public init(events: [TrackedEvent] = [], mutations: [QueuedMutation] = []) {
         state = TrackingState(events: Dictionary(events.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest }),
@@ -121,11 +134,30 @@ public actor InMemoryTrackingStore: TrackingStore {
         state.queue.unconfirmedCount(forEntity: entityId)
     }
 
+    public func nextAttemptDate(babyId: UUID?) async throws -> Date? {
+        state.queue.nextAttemptDate(babyId: babyId)
+    }
+
+    public func syncCursor(babyId: UUID) async throws -> String? { cursors[babyId] }
+
+    public func applyPulled(_ changes: [PulledChange], babyId: UUID, cursor: String?) async throws {
+        for change in changes { state.applyPulled(change) }
+        if let cursor { cursors[babyId] = cursor }
+    }
+
+    public func resetSyncedState(babyId: UUID) async throws {
+        cursors[babyId] = nil
+        let withMutations = Set(state.queue.mutations.map(\.entityId))
+        state.events = state.events.filter { $0.value.babyId != babyId || withMutations.contains($0.key) }
+    }
+
     public func clear(babyId: UUID?) async throws {
         if let babyId {
             state.events = state.events.filter { $0.value.babyId != babyId }
+            cursors[babyId] = nil
         } else {
             state.events.removeAll()
+            cursors.removeAll()
         }
         state.queue.removeAll(forBaby: babyId)
     }

@@ -63,5 +63,8 @@ public enum ProblemCode {
     public static let alreadyMember = "ALREADY_MEMBER"
     public static let versionConflict = "VERSION_CONFLICT"
     public static let rateLimited = "RATE_LIMITED"
+    public static let quotaExceeded = "QUOTA_EXCEEDED"
+    public static let syncCursorExpired = "SYNC_CURSOR_EXPIRED"
+    public static let payloadTooLarge = "PAYLOAD_TOO_LARGE"
     public static let clientUpgradeRequired = "CLIENT_UPGRADE_REQUIRED"
 }

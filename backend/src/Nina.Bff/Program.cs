@@ -87,6 +87,9 @@ app.MapGet("/ready", async (INinaApiClient api, CancellationToken ct) =>
 app.MapIdentityProxy();
 app.MapFamilyProxy();
 app.MapTrackingProxy();
+app.MapPrivacyProxy();
+app.MapSubscriptionsProxy();
+app.MapSleepProxy();
 
 await app.RunAsync();
 

@@ -25,7 +25,7 @@ final class TrackingLocalizationTests: XCTestCase {
     func testTrackingMessagesAndUndoKeysExist() throws {
         let keys = ["error.event_forbidden", "error.sleep_already_open", "error.no_open_sleep", "error.cannot_undo",
                     "error.event_not_found", "error.local_storage", "undo.saved", "undo.deleted", "undo.sleep_started",
-                    "undo.sleep_stopped", "tracking.read_only", "sync.offline", "sync.syncing", "sync.all_synced"]
+                    "undo.sleep_stopped", "tracking.read_only", "sync.offline", "sync.syncing", "sync.all_synced", "sync.clock_skew"]
         for language in languages {
             let table = try strings(language)
             for key in keys { XCTAssertNotNil(table[key], "\(language): \(key)") }

@@ -319,6 +319,7 @@
 "summary.pumpings %lld" = "Pumpings %lld";
 "summary.sleep %@ %lld" = "Sleep %@ · Naps %lld";
 "sync.all_synced" = "Everything is synced";
+"sync.clock_skew" = "This device's clock looks wrong. Fix the date and time so your records stay in the right order.";
 "sync.discard_rejected" = "Discard unsent entries";
 "sync.error_since %@" = "We could not sync since %@. Your data is safe on this device.";
 "sync.offline" = "No connection. Your entries are kept on this device.";

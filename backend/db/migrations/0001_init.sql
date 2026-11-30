@@ -1308,6 +1308,7 @@ CREATE TABLE nina.subscription (
   status                    text NOT NULL CHECK (status IN ('ACTIVE', 'GRACE', 'EXPIRED', 'CANCELLED', 'REVOKED')),
   valid_until               timestamptz,
   last_validated_at         timestamptz,
+  auto_renews               boolean,                 -- informado pela loja na validacao (nulo = desconhecido)
   created_at                timestamptz NOT NULL DEFAULT now(),
   updated_at                timestamptz NOT NULL DEFAULT now(),
   UNIQUE (store, original_transaction_ref)         -- INV-26: restauracao reaproveita a mesma assinatura
@@ -1411,6 +1412,297 @@ CREATE FUNCTION nina.is_entitlement_member(p_entitlement uuid) RETURNS boolean
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = nina, pg_temp AS
 $$ SELECT EXISTS (SELECT 1 FROM nina.family_entitlement_member m
                    WHERE m.entitlement_id = p_entitlement AND m.user_id = nina.current_user_id() AND m.removed_at IS NULL) $$;
+
+-- BE-007: assento adicional pendente por e-mail (a pessoa ainda nao tem conta verificada). Guarda so o hash do e-mail (SHA-256 do e-mail
+-- normalizado) e uma mascara para exibicao; nunca o e-mail em claro. Uma pendencia por familia (premium: 1 adicional). Escrita so pelas
+-- funcoes definer abaixo; o app le a da propria familia. O convite e reivindicado por nina.claim_family_seat() (e-mail verificado).
+CREATE TABLE nina.family_seat_invite (
+  family_id    uuid PRIMARY KEY REFERENCES nina.family(id) ON DELETE CASCADE,
+  email_hash   bytea NOT NULL CHECK (octet_length(email_hash) = 32),
+  email_masked text NOT NULL CHECK (length(email_masked) BETWEEN 1 AND 254),
+  invited_by   uuid REFERENCES nina.app_user(id) ON DELETE SET NULL,
+  created_at   timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX family_seat_invite_hash_ix ON nina.family_seat_invite (email_hash);
+
+-- Catalogo: o plano inclui o recurso? (flag inexistente = bloqueado; OPEN = todos; DISABLED = ninguem; GATED = plan_feature).
+CREATE FUNCTION nina.plan_has_feature(p_plan_code text, p_flag text) RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = nina, pg_temp AS $$
+  SELECT coalesce((
+    SELECT CASE f.status
+             WHEN 'OPEN' THEN true
+             WHEN 'DISABLED' THEN false
+             ELSE coalesce((SELECT pf.enabled FROM nina.plan_feature pf JOIN nina.plan p ON p.id = pf.plan_id
+                             WHERE p.code = p_plan_code AND pf.flag_key = f.flag_key), false)
+           END
+      FROM nina.feature_flag f WHERE f.flag_key = p_flag), false) $$;
+
+-- Plano vigente de uma familia (melhor entitlement vivo; sem entitlement = free). Interna: so as funcoes definer abaixo a chamam.
+CREATE FUNCTION nina.family_plan_code(p_family uuid) RETURNS text
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = nina, pg_temp AS $$
+  SELECT coalesce((
+    SELECT p.code FROM nina.family_entitlement e JOIN nina.plan p ON p.id = e.plan_id AND p.is_active
+     WHERE e.family_id = p_family AND e.status IN ('ACTIVE', 'GRACE')
+       AND e.valid_from <= now() AND (e.valid_until IS NULL OR e.valid_until > now())
+     ORDER BY p.rank DESC LIMIT 1), 'free') $$;
+
+-- Pergunta de OUTROS modulos: a familia tem o recurso? So responde a quem a integra (titular ou membro vivo do entitlement); para os
+-- demais responde "nao" sem revelar nada (sem oraculo sobre familias alheias).
+CREATE FUNCTION nina.family_has_feature(p_family uuid, p_flag text) RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = nina, pg_temp AS $$
+  SELECT CASE WHEN nina.current_user_id() IS NOT NULL AND (
+           EXISTS (SELECT 1 FROM nina.family f WHERE f.id = p_family AND f.owner_user_id = nina.current_user_id())
+        OR EXISTS (SELECT 1 FROM nina.family_entitlement_member m JOIN nina.family_entitlement e ON e.id = m.entitlement_id
+                    WHERE e.family_id = p_family AND m.user_id = nina.current_user_id() AND m.removed_at IS NULL))
+         THEN nina.plan_has_feature(nina.family_plan_code(p_family), p_flag)
+         ELSE false END $$;
+
+-- Idem para o bebe: a familia do bebe (baby.family_id) e a titular do plano. Sem vinculo ativo com o bebe = "nao".
+CREATE FUNCTION nina.baby_has_feature(p_baby uuid, p_flag text) RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = nina, pg_temp AS $$
+  SELECT CASE WHEN nina.current_user_id() IS NOT NULL AND nina.can_read_baby(p_baby)
+         THEN nina.plan_has_feature(nina.family_plan_code((SELECT b.family_id FROM nina.baby b WHERE b.id = p_baby)), p_flag)
+         ELSE false END $$;
+
+-- Aplica uma compra JA VALIDADA pela API junto a loja (BE-007). O comprador e o usuario do contexto e a assinatura pertence a SUA familia;
+-- recibo de outra familia = NN022 (RF-042-A6). Idempotente por (store, original_transaction_ref) (INV-26). Estado e expiracao vem do que
+-- o servidor calculou, nunca do cliente. Retorno: outcome APPLIED | STALE (recibo mais antigo que o ja gravado; nada muda) |
+-- ALREADY_ENTITLED (a familia ja tem outro entitlement vivo; a assinatura e registrada, o entitlement nao muda).
+CREATE FUNCTION nina.apply_subscription_receipt(
+  p_store text, p_product_ref text, p_original_ref text, p_store_ref text, p_status text,
+  p_expires_at timestamptz, p_access_until timestamptz, p_auto_renews boolean, p_plan_code text)
+RETURNS TABLE (subscription_id uuid, entitlement_id uuid, outcome text)
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = nina, pg_temp AS $$
+#variable_conflict use_column
+DECLARE
+  v_user uuid := nina.current_user_id(); v_family uuid; v_plan smallint; v_sub nina.subscription%ROWTYPE;
+  v_sid uuid; v_ent nina.family_entitlement%ROWTYPE; v_live uuid; v_eid uuid; v_outcome text := 'APPLIED'; v_alive boolean;
+BEGIN
+  IF v_user IS NULL OR NOT EXISTS (SELECT 1 FROM nina.app_user WHERE id = v_user AND status = 'ACTIVE') THEN
+    RAISE EXCEPTION 'compra exige usuario ativo no contexto (nina.user_id)' USING ERRCODE = 'NN040';
+  END IF;
+  IF p_store NOT IN ('APPLE', 'GOOGLE') OR p_status NOT IN ('ACTIVE', 'GRACE', 'EXPIRED', 'REVOKED')
+     OR coalesce(btrim(p_original_ref), '') = '' OR coalesce(btrim(p_store_ref), '') = '' OR coalesce(btrim(p_product_ref), '') = '' THEN
+    RAISE EXCEPTION 'compra invalida' USING ERRCODE = '22023';
+  END IF;
+  SELECT id INTO v_plan FROM nina.plan WHERE code = p_plan_code AND is_active;
+  IF v_plan IS NULL THEN RAISE EXCEPTION 'plano inexistente' USING ERRCODE = 'NN020'; END IF;
+  INSERT INTO nina.family (owner_user_id) VALUES (v_user) ON CONFLICT (owner_user_id) DO NOTHING;
+  SELECT id INTO v_family FROM nina.family WHERE owner_user_id = v_user;
+  PERFORM pg_advisory_xact_lock(hashtextextended('subscription:' || v_family::text, 0));   -- serializa compras da mesma familia
+
+  SELECT * INTO v_sub FROM nina.subscription WHERE store = p_store AND original_transaction_ref = p_original_ref FOR UPDATE;
+  IF FOUND AND v_sub.family_id <> v_family THEN
+    RAISE EXCEPTION 'compra vinculada a outra conta' USING ERRCODE = 'NN022';
+  END IF;
+  IF NOT FOUND THEN
+    INSERT INTO nina.subscription (family_id, purchaser_user_id, plan_id, store, product_ref, original_transaction_ref, store_transaction_ref,
+                                   status, valid_until, last_validated_at, auto_renews)
+    VALUES (v_family, v_user, v_plan, p_store, p_product_ref, p_original_ref, p_store_ref, p_status, p_expires_at, now(), p_auto_renews)
+    RETURNING id INTO v_sid;
+  ELSE
+    v_sid := v_sub.id;
+    IF p_status <> 'REVOKED' AND v_sub.valid_until IS NOT NULL AND p_expires_at < v_sub.valid_until THEN
+      v_outcome := 'STALE';
+      UPDATE nina.subscription SET last_validated_at = now() WHERE id = v_sid;
+    ELSE
+      UPDATE nina.subscription SET plan_id = v_plan, product_ref = p_product_ref, store_transaction_ref = p_store_ref, status = p_status,
+             valid_until = p_expires_at, last_validated_at = now(), auto_renews = p_auto_renews WHERE id = v_sid;
+    END IF;
+  END IF;
+
+  SELECT * INTO v_ent FROM nina.family_entitlement WHERE subscription_id = v_sid ORDER BY created_at DESC LIMIT 1 FOR UPDATE;
+  v_eid := v_ent.id;
+  IF v_outcome = 'APPLIED' THEN
+    SELECT e.id INTO v_live FROM nina.family_entitlement e WHERE e.family_id = v_family AND e.status IN ('ACTIVE', 'GRACE');
+    v_alive := p_status IN ('ACTIVE', 'GRACE') AND p_access_until > now();
+    IF v_alive THEN
+      IF v_live IS NOT NULL AND v_live IS DISTINCT FROM v_eid THEN
+        v_outcome := 'ALREADY_ENTITLED';
+      ELSIF v_eid IS NOT NULL THEN       -- renovacao/restauracao: reaproveita a linha (e o assento adicional, se ainda ativo)
+        UPDATE nina.family_entitlement SET plan_id = v_plan, status = p_status, valid_until = p_access_until WHERE id = v_eid;
+      ELSE
+        INSERT INTO nina.family_entitlement (family_id, plan_id, source, subscription_id, status, valid_until)
+        VALUES (v_family, v_plan, 'SUBSCRIPTION', v_sid, p_status, p_access_until) RETURNING id INTO v_eid;
+        INSERT INTO nina.family_entitlement_member (entitlement_id, user_id, member_role) VALUES (v_eid, v_user, 'HOLDER');
+      END IF;
+    ELSIF v_eid IS NOT NULL AND v_ent.status IN ('ACTIVE', 'GRACE') THEN
+      UPDATE nina.family_entitlement SET status = CASE WHEN p_status = 'REVOKED' THEN 'REVOKED' ELSE 'EXPIRED' END WHERE id = v_eid;
+    END IF;
+  END IF;
+  RETURN QUERY SELECT v_sid, v_eid, v_outcome;
+END $$;
+
+-- Atribui o assento adicional (so o TITULAR do entitlement vivo). Exatamente um entre membership_id (cuidador ATIVO de bebe do qual o
+-- chamador e Owner) e e-mail. O adicional nao precisa ser cuidador (ADR-0009). Retorna 'ACTIVE' (ja tem conta verificada) ou 'PENDING'.
+-- Erros: NN023 sem entitlement vivo | NN024 chamador nao e o titular | NN025 alvo inexistente/fora do alcance (404 uniforme) |
+-- NN026 alvo ja e titular | NN021 assento ja ocupado por outra pessoa (trigger).
+CREATE FUNCTION nina.assign_family_seat(p_membership uuid, p_email text) RETURNS text
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = nina, pg_temp AS $$
+DECLARE
+  v_user uuid := nina.current_user_id(); v_family uuid; v_ent uuid; v_target uuid; v_baby uuid; v_email text; v_current uuid;
+BEGIN
+  IF v_user IS NULL THEN RAISE EXCEPTION 'atribuicao exige usuario no contexto' USING ERRCODE = 'NN040'; END IF;
+  IF (p_membership IS NULL) = (p_email IS NULL) THEN RAISE EXCEPTION 'informe membership_id ou email' USING ERRCODE = '22023'; END IF;
+  SELECT id INTO v_family FROM nina.family WHERE owner_user_id = v_user;
+  IF v_family IS NOT NULL THEN
+    PERFORM pg_advisory_xact_lock(hashtextextended('subscription:' || v_family::text, 0));
+    SELECT e.id INTO v_ent FROM nina.family_entitlement e
+     WHERE e.family_id = v_family AND e.status IN ('ACTIVE', 'GRACE') AND e.valid_from <= now() AND (e.valid_until IS NULL OR e.valid_until > now());
+  END IF;
+  IF v_ent IS NULL THEN
+    IF EXISTS (SELECT 1 FROM nina.family_entitlement_member m JOIN nina.family_entitlement e ON e.id = m.entitlement_id
+                WHERE m.user_id = v_user AND m.member_role = 'ADDITIONAL' AND m.removed_at IS NULL AND e.status IN ('ACTIVE', 'GRACE')) THEN
+      RAISE EXCEPTION 'so o titular atribui o assento' USING ERRCODE = 'NN024';
+    END IF;
+    RAISE EXCEPTION 'sem entitlement vivo' USING ERRCODE = 'NN023';
+  END IF;
+
+  IF p_membership IS NOT NULL THEN
+    SELECT m.user_id, m.baby_id INTO v_target, v_baby FROM nina.caregiver_membership m WHERE m.id = p_membership AND m.status = 'ACTIVE';
+    IF v_target IS NULL OR nina.baby_role(v_baby) IS DISTINCT FROM 'OWNER' THEN
+      RAISE EXCEPTION 'cuidador inexistente' USING ERRCODE = 'NN025';
+    END IF;
+  ELSE
+    v_email := lower(btrim(p_email));
+    IF length(v_email) > 254 OR position('@' IN v_email) <= 1 THEN RAISE EXCEPTION 'e-mail invalido' USING ERRCODE = '22023'; END IF;
+    SELECT u.id INTO v_target FROM nina.app_user u WHERE u.email_normalized = v_email AND u.email_verified_at IS NOT NULL AND u.status = 'ACTIVE';
+  END IF;
+
+  IF v_target = v_user OR EXISTS (SELECT 1 FROM nina.family_entitlement_member m JOIN nina.family_entitlement e ON e.id = m.entitlement_id
+                                   WHERE m.user_id = v_target AND m.member_role = 'HOLDER' AND m.removed_at IS NULL
+                                     AND e.status IN ('ACTIVE', 'GRACE') AND (e.valid_until IS NULL OR e.valid_until > now())) THEN
+    RAISE EXCEPTION 'a pessoa ja e titular de um plano' USING ERRCODE = 'NN026';
+  END IF;
+
+  IF v_target IS NULL THEN      -- ainda sem conta com este e-mail verificado: pendencia por hash
+    IF EXISTS (SELECT 1 FROM nina.family_entitlement_member m WHERE m.entitlement_id = v_ent AND m.member_role = 'ADDITIONAL' AND m.removed_at IS NULL) THEN
+      RAISE EXCEPTION 'assento ocupado' USING ERRCODE = 'NN021';
+    END IF;
+    INSERT INTO nina.family_seat_invite (family_id, email_hash, email_masked, invited_by)
+    VALUES (v_family, sha256(convert_to(v_email, 'UTF8')), left(v_email, 1) || '***' || substr(v_email, position('@' IN v_email)), v_user)
+    ON CONFLICT (family_id) DO UPDATE SET email_hash = EXCLUDED.email_hash, email_masked = EXCLUDED.email_masked,
+                                          invited_by = EXCLUDED.invited_by, created_at = now();
+    RETURN 'PENDING';
+  END IF;
+
+  SELECT m.user_id INTO v_current FROM nina.family_entitlement_member m
+   WHERE m.entitlement_id = v_ent AND m.member_role = 'ADDITIONAL' AND m.removed_at IS NULL;
+  IF v_current IS NOT NULL AND v_current <> v_target THEN RAISE EXCEPTION 'assento ocupado' USING ERRCODE = 'NN021'; END IF;
+  INSERT INTO nina.family_entitlement_member (entitlement_id, user_id, member_role) VALUES (v_ent, v_target, 'ADDITIONAL')
+  ON CONFLICT (entitlement_id, user_id) DO UPDATE SET member_role = 'ADDITIONAL', removed_at = NULL, added_at = now();
+  DELETE FROM nina.family_seat_invite WHERE family_id = v_family;
+  RETURN 'ACTIVE';
+END $$;
+
+-- Libera o assento adicional (e a pendencia por e-mail) da familia do chamador. Retorna false quando nao havia nada a liberar (404).
+CREATE FUNCTION nina.release_family_seat() RETURNS boolean
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = nina, pg_temp AS $$
+DECLARE v_user uuid := nina.current_user_id(); v_family uuid; v_n integer; v_m integer;
+BEGIN
+  IF v_user IS NULL THEN RAISE EXCEPTION 'liberacao exige usuario no contexto' USING ERRCODE = 'NN040'; END IF;
+  SELECT id INTO v_family FROM nina.family WHERE owner_user_id = v_user;
+  IF v_family IS NULL THEN RETURN false; END IF;
+  PERFORM pg_advisory_xact_lock(hashtextextended('subscription:' || v_family::text, 0));
+  UPDATE nina.family_entitlement_member SET removed_at = now()
+   WHERE member_role = 'ADDITIONAL' AND removed_at IS NULL
+     AND entitlement_id IN (SELECT e.id FROM nina.family_entitlement e WHERE e.family_id = v_family);
+  GET DIAGNOSTICS v_n = ROW_COUNT;
+  DELETE FROM nina.family_seat_invite WHERE family_id = v_family;
+  GET DIAGNOSTICS v_m = ROW_COUNT;
+  RETURN v_n + v_m > 0;
+END $$;
+
+-- Reivindica o assento pendente por e-mail: o usuario do contexto precisa ter o e-mail VERIFICADO e a familia um entitlement vivo com vaga.
+-- Retorna o id da familia que concedeu o assento, ou NULL. Nao falha: sem vaga/entitlement a pendencia segue.
+CREATE FUNCTION nina.claim_family_seat() RETURNS uuid
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = nina, pg_temp AS $$
+DECLARE v_user uuid := nina.current_user_id(); v_hash bytea; v_family uuid; v_ent uuid;
+BEGIN
+  IF v_user IS NULL THEN RETURN NULL; END IF;
+  SELECT sha256(convert_to(u.email_normalized, 'UTF8')) INTO v_hash FROM nina.app_user u
+   WHERE u.id = v_user AND u.email_verified_at IS NOT NULL AND u.status = 'ACTIVE' AND u.email_normalized IS NOT NULL;
+  IF v_hash IS NULL THEN RETURN NULL; END IF;
+  SELECT i.family_id INTO v_family FROM nina.family_seat_invite i JOIN nina.family f ON f.id = i.family_id
+   WHERE i.email_hash = v_hash AND f.owner_user_id <> v_user
+   ORDER BY i.created_at LIMIT 1;
+  IF v_family IS NULL THEN RETURN NULL; END IF;
+  PERFORM pg_advisory_xact_lock(hashtextextended('subscription:' || v_family::text, 0));
+  SELECT e.id INTO v_ent FROM nina.family_entitlement e
+   WHERE e.family_id = v_family AND e.status IN ('ACTIVE', 'GRACE') AND e.valid_from <= now() AND (e.valid_until IS NULL OR e.valid_until > now());
+  IF v_ent IS NULL OR EXISTS (SELECT 1 FROM nina.family_entitlement_member m WHERE m.entitlement_id = v_ent AND m.removed_at IS NULL AND m.member_role = 'ADDITIONAL')
+     OR EXISTS (SELECT 1 FROM nina.family_entitlement_member m JOIN nina.family_entitlement e ON e.id = m.entitlement_id
+                 WHERE m.user_id = v_user AND m.member_role = 'HOLDER' AND m.removed_at IS NULL AND e.status IN ('ACTIVE', 'GRACE')) THEN
+    RETURN NULL;
+  END IF;
+  INSERT INTO nina.family_entitlement_member (entitlement_id, user_id, member_role) VALUES (v_ent, v_user, 'ADDITIONAL')
+  ON CONFLICT (entitlement_id, user_id) DO UPDATE SET member_role = 'ADDITIONAL', removed_at = NULL, added_at = now();
+  DELETE FROM nina.family_seat_invite WHERE family_id = v_family;
+  RETURN v_family;
+END $$;
+
+-- Entitlement efetivo do chamador (RB-009): melhor plano vivo (titular antes de adicional). Sem entitlement vivo, mostra o estado da ULTIMA
+-- assinatura da propria familia (EXPIRED/REVOKED), ou nenhuma linha. O nome do titular so sai para quem recebe o assento de outra familia.
+CREATE FUNCTION nina.my_entitlement() RETURNS TABLE (
+  plan_code text, status text, member_role text, owner_display_name text, valid_until timestamptz,
+  store text, subscription_valid_until timestamptz, auto_renews boolean)
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = nina, pg_temp AS $$
+#variable_conflict use_column
+DECLARE v_user uuid := nina.current_user_id();
+BEGIN
+  IF v_user IS NULL THEN RETURN; END IF;
+  RETURN QUERY
+    SELECT p.code, e.status, m.member_role,
+           CASE WHEN m.member_role = 'ADDITIONAL' THEN o.display_name END,
+           e.valid_until, s.store, s.valid_until, s.auto_renews
+      FROM nina.family_entitlement_member m
+      JOIN nina.family_entitlement e ON e.id = m.entitlement_id
+      JOIN nina.plan p ON p.id = e.plan_id AND p.is_active
+      JOIN nina.family f ON f.id = e.family_id
+      LEFT JOIN nina.app_user o ON o.id = f.owner_user_id
+      LEFT JOIN nina.subscription s ON s.id = e.subscription_id
+     WHERE m.user_id = v_user AND m.removed_at IS NULL AND e.status IN ('ACTIVE', 'GRACE')
+       AND e.valid_from <= now() AND (e.valid_until IS NULL OR e.valid_until > now())
+     ORDER BY p.rank DESC, (m.member_role = 'HOLDER') DESC LIMIT 1;
+  IF FOUND THEN RETURN; END IF;
+  RETURN QUERY
+    SELECT 'free'::text, CASE WHEN s.status IN ('ACTIVE', 'GRACE') THEN 'EXPIRED' ELSE s.status END, 'HOLDER'::text, NULL::text,
+           s.valid_until, s.store, s.valid_until, s.auto_renews
+      FROM nina.subscription s JOIN nina.family f ON f.id = s.family_id
+     WHERE f.owner_user_id = v_user AND (s.status IN ('EXPIRED', 'REVOKED', 'CANCELLED') OR s.valid_until <= now())
+     ORDER BY s.updated_at DESC LIMIT 1;
+END $$;
+
+-- Assentos do plano familiar, so para o TITULAR do entitlement vivo (zero linhas para os demais).
+CREATE FUNCTION nina.my_family_seats() RETURNS TABLE (
+  total integer, used integer, additional_user uuid, additional_membership uuid, email_masked text, status text, is_caregiver boolean)
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = nina, pg_temp AS $$
+#variable_conflict use_column
+DECLARE v_user uuid := nina.current_user_id(); v_ent uuid; v_family uuid; v_total integer; v_used integer; v_add uuid;
+BEGIN
+  IF v_user IS NULL THEN RETURN; END IF;
+  SELECT e.id, e.family_id, p.max_premium_members INTO v_ent, v_family, v_total
+    FROM nina.family_entitlement e JOIN nina.family f ON f.id = e.family_id JOIN nina.plan p ON p.id = e.plan_id
+   WHERE f.owner_user_id = v_user AND e.status IN ('ACTIVE', 'GRACE') AND e.valid_from <= now() AND (e.valid_until IS NULL OR e.valid_until > now());
+  IF v_ent IS NULL THEN RETURN; END IF;
+  SELECT count(*) INTO v_used FROM nina.family_entitlement_member m WHERE m.entitlement_id = v_ent AND m.removed_at IS NULL;
+  SELECT m.user_id INTO v_add FROM nina.family_entitlement_member m
+   WHERE m.entitlement_id = v_ent AND m.member_role = 'ADDITIONAL' AND m.removed_at IS NULL;
+  IF v_add IS NOT NULL THEN
+    RETURN QUERY
+      SELECT v_total, v_used, v_add,
+             (SELECT cm.id FROM nina.caregiver_membership cm WHERE cm.user_id = v_add AND cm.status = 'ACTIVE' AND nina.baby_role(cm.baby_id) = 'OWNER' ORDER BY cm.accepted_at LIMIT 1),
+             (SELECT left(u.email_normalized, 1) || '***' || substr(u.email_normalized, position('@' IN u.email_normalized)) FROM nina.app_user u WHERE u.id = v_add),
+             'ACTIVE'::text,
+             EXISTS (SELECT 1 FROM nina.caregiver_membership cm WHERE cm.user_id = v_add AND cm.status = 'ACTIVE' AND nina.baby_role(cm.baby_id) = 'OWNER');
+  ELSE
+    RETURN QUERY
+      SELECT v_total, v_used, NULL::uuid, NULL::uuid, i.email_masked, 'PENDING'::text, false
+        FROM nina.family_seat_invite i WHERE i.family_id = v_family
+      UNION ALL SELECT v_total, v_used, NULL::uuid, NULL::uuid, NULL::text, NULL::text, NULL::boolean
+       WHERE NOT EXISTS (SELECT 1 FROM nina.family_seat_invite i WHERE i.family_id = v_family);
+  END IF;
+END $$;
 
 -- Auditoria de alteracao de configuracao (ADR-0005): exige ator
 CREATE TABLE nina.config_change (
@@ -1554,7 +1846,7 @@ CREATE TRIGGER config_change_no_truncate BEFORE TRUNCATE ON nina.config_change F
 CREATE TABLE nina.audit_action (
   action       text PRIMARY KEY CHECK (action ~ '^[a-z][a-z0-9_.]*$'),
   is_critical  boolean NOT NULL DEFAULT false,
-  caller       text NOT NULL CHECK (caller IN ('USER', 'PRE_AUTH', 'PRIVILEGED')),   -- quem pode registrar: usuario autenticado | tentativa sem sessao | worker
+  caller       text NOT NULL CHECK (caller IN ('USER', 'PRE_AUTH', 'PRIVILEGED', 'INTERNAL')),   -- quem pode registrar: usuario autenticado | tentativa sem sessao | worker | INTERNAL = gravada so por funcoes/gatilhos definer (nenhum chamador a registra; entra aqui so para declarar as chaves expostas)
   results      text[] NOT NULL DEFAULT ARRAY['SUCCESS'],
   allowed_keys text[] NOT NULL DEFAULT ARRAY[]::text[],
   CONSTRAINT audit_action_results_ck CHECK (results <@ ARRAY['SUCCESS', 'FAILURE', 'DENIED'])
@@ -1636,13 +1928,40 @@ BEGIN
   RETURN v_id;
 END $$;
 
--- Leitura da PROPRIA trilha (RF-054/LGPD art. 18): so eventos em que o usuario e o ator, sem ip_hash nem request_id.
+-- Metadados EXPOSTOS ao titular/Owner (BE-008, INV-28): so as chaves declaradas em audit_action.allowed_keys para a acao (acao fora do
+-- catalogo = nada) e nunca o `jti` (identificador de reautenticacao). O app nao le audit_event nem audit_action; so por estas funcoes.
+CREATE FUNCTION nina.audit_public_metadata(p_action text, p_meta jsonb) RETURNS jsonb
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = nina, pg_temp AS $$
+  SELECT coalesce(jsonb_object_agg(e.key, e.value), '{}'::jsonb)
+    FROM jsonb_each(coalesce(p_meta, '{}'::jsonb)) e
+   WHERE e.key <> 'jti' AND e.key = ANY (coalesce((SELECT a.allowed_keys FROM nina.audit_action a WHERE a.action = p_action), ARRAY[]::text[])) $$;
+
+-- Leitura da PROPRIA trilha (RF-054/LGPD art. 18): so eventos em que o usuario e o ator, sem ip_hash nem request_id, e com os
+-- metadados filtrados pelo catalogo (audit_public_metadata).
 CREATE FUNCTION nina.my_audit_events(p_limit integer DEFAULT 50, p_before bigint DEFAULT NULL)
 RETURNS TABLE (id bigint, occurred_at timestamptz, action text, entity_type text, entity_id uuid, result text, device_id uuid, metadata_safe jsonb)
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = nina, pg_temp AS $$
-  SELECT e.id, e.occurred_at, e.action, e.entity_type, e.entity_id, e.result, e.device_id, e.metadata_safe
+  SELECT e.id, e.occurred_at, e.action, e.entity_type, e.entity_id, e.result, e.device_id, nina.audit_public_metadata(e.action, e.metadata_safe)
     FROM nina.audit_event e
    WHERE e.actor_user_id = nina.current_user_id() AND nina.current_user_id() IS NOT NULL
+     AND (p_before IS NULL OR e.id < p_before)
+   ORDER BY e.id DESC
+   LIMIT least(greatest(coalesce(p_limit, 50), 1), 200) $$;
+
+-- Atividade de ACESSO de um bebe (convites aceitos/recusados, saidas, remocoes, mudancas de papel, transferencia), so para o OWNER ATIVO
+-- do bebe (RF-055/RF-020). Devolve o ator (id e nome de exibicao: dado do adulto dentro do MESMO bebe, privacy-spec 5.4), nunca
+-- ip_hash/request_id/device_id, e os metadados so pelo catalogo. Quem nao e Owner ativo (ou bebe excluido) recebe zero linhas.
+CREATE FUNCTION nina.baby_audit_events(p_baby uuid, p_limit integer DEFAULT 50, p_before bigint DEFAULT NULL)
+RETURNS TABLE (id bigint, occurred_at timestamptz, actor_user_id uuid, actor_display_name text, action text, entity_type text, entity_id uuid,
+               result text, metadata_safe jsonb)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = nina, pg_temp AS $$
+  SELECT e.id, e.occurred_at, e.actor_user_id, u.display_name, e.action, e.entity_type, e.entity_id, e.result,
+         nina.audit_public_metadata(e.action, e.metadata_safe)
+    FROM nina.audit_event e
+    LEFT JOIN nina.app_user u ON u.id = e.actor_user_id AND u.status <> 'DELETED'
+   WHERE nina.baby_role(p_baby) = 'OWNER' AND e.baby_id = p_baby
+     AND e.action IN ('baby.invitation_accepted', 'baby.invitation_declined', 'baby.member_left', 'baby.member_removed',
+                      'baby.member_role_changed', 'baby.ownership_transferred')
      AND (p_before IS NULL OR e.id < p_before)
    ORDER BY e.id DESC
    LIMIT least(greatest(coalesce(p_limit, 50), 1), 200) $$;
@@ -1763,6 +2082,41 @@ BEGIN
          OR (NEW.value #>> '{}')::numeric NOT BETWEEN 35 AND 3650 THEN
         RAISE EXCEPTION 'erasure_ledger.retention_days deve ser int entre 35 e 3650 (>= ciclo de backup)' USING ERRCODE = 'check_violation';
       END IF;
+    -- BE-005b: limites publicados em GET /reference-data e lidos pelo Tracking (volumes nunca acima do CHECK de 5000 mL do banco)
+    WHEN 'limits.bottle_volume_ml_max', 'limits.pumping_volume_ml_max' THEN
+      IF NEW.value_type <> 'INT' OR jsonb_typeof(NEW.value) <> 'number' OR (NEW.value #>> '{}') !~ '^[0-9]+$'
+         OR (NEW.value #>> '{}')::numeric NOT BETWEEN 1 AND 5000 THEN
+        RAISE EXCEPTION '% deve ser int entre 1 e 5000', NEW.param_key USING ERRCODE = 'check_violation';
+      END IF;
+    WHEN 'limits.sync_max_clock_skew_seconds' THEN
+      IF NEW.value_type <> 'INT' OR jsonb_typeof(NEW.value) <> 'number' OR (NEW.value #>> '{}') !~ '^[0-9]+$'
+         OR (NEW.value #>> '{}')::numeric NOT BETWEEN 0 AND 604800 THEN
+        RAISE EXCEPTION 'limits.sync_max_clock_skew_seconds deve ser int entre 0 e 604800' USING ERRCODE = 'check_violation';
+      END IF;
+    WHEN 'limits.sync_max_events_per_baby_per_day', 'limits.sync_max_entities_per_baby' THEN
+      IF NEW.value_type <> 'INT' OR jsonb_typeof(NEW.value) <> 'number' OR (NEW.value #>> '{}') !~ '^[0-9]+$'
+         OR (NEW.value #>> '{}')::numeric NOT BETWEEN 1 AND 100000000 THEN
+        RAISE EXCEPTION '% deve ser int entre 1 e 100000000', NEW.param_key USING ERRCODE = 'check_violation';
+      END IF;
+    WHEN 'limits.aggregates_min_days_required' THEN
+      IF NEW.value_type <> 'INT' OR jsonb_typeof(NEW.value) <> 'number' OR (NEW.value #>> '{}') !~ '^[0-9]+$'
+         OR (NEW.value #>> '{}')::numeric NOT BETWEEN 1 AND 31 THEN
+        RAISE EXCEPTION 'limits.aggregates_min_days_required deve ser int entre 1 e 31' USING ERRCODE = 'check_violation';
+      END IF;
+    WHEN 'privacy.request_ack_hours' THEN
+      IF NEW.value_type <> 'INT' OR jsonb_typeof(NEW.value) <> 'number' OR (NEW.value #>> '{}') !~ '^[0-9]+$'
+         OR (NEW.value #>> '{}')::numeric NOT BETWEEN 1 AND 720 THEN
+        RAISE EXCEPTION 'privacy.request_ack_hours deve ser int entre 1 e 720' USING ERRCODE = 'check_violation';
+      END IF;
+    WHEN 'reference.diaper_types', 'reference.feeding_types', 'reference.milk_types', 'reference.sleep_methods' THEN
+      IF NEW.value_type <> 'JSON' OR jsonb_typeof(NEW.value) <> 'array' OR jsonb_array_length(NEW.value) = 0
+         OR EXISTS (SELECT 1 FROM jsonb_array_elements(NEW.value) e WHERE jsonb_typeof(e) <> 'string' OR length(e #>> '{}') NOT BETWEEN 1 AND 40) THEN
+        RAISE EXCEPTION '% deve ser uma lista nao vazia de textos (1..40 caracteres)', NEW.param_key USING ERRCODE = 'check_violation';
+      END IF;
+    WHEN 'reference.version' THEN
+      IF NEW.value_type <> 'STRING' OR jsonb_typeof(NEW.value) <> 'string' OR length(NEW.value #>> '{}') NOT BETWEEN 1 AND 40 THEN
+        RAISE EXCEPTION 'reference.version deve ser texto de 1 a 40 caracteres' USING ERRCODE = 'check_violation';
+      END IF;
     ELSE NULL;
   END CASE;
   RETURN NEW;
@@ -1790,7 +2144,11 @@ CREATE TABLE nina.data_export_request (
   baby_ids       uuid[] NOT NULL DEFAULT '{}',           -- SR-011: bebes cujo conteudo o arquivo contem (erase_baby invalida o arquivo)
   expires_at     timestamptz,
   schema_version integer NOT NULL DEFAULT 1,
-  completed_at   timestamptz
+  completed_at   timestamptz,
+  privacy_request_id uuid,                               -- BE-008: ACCESS/EXPORT de privacy_request que originou o arquivo (FK abaixo, apos a tabela)
+  download_link_id   uuid,                               -- BE-008: link de download vigente (curto e de uso unico); NULL = nenhum. So as funcoes definer o gravam
+  download_link_expires_at timestamptz,
+  CONSTRAINT data_export_link_ck CHECK ((download_link_id IS NULL) = (download_link_expires_at IS NULL))
 );
 CREATE INDEX data_export_user_ix ON nina.data_export_request (user_id, requested_at DESC);
 
@@ -1883,12 +2241,15 @@ CREATE TABLE nina.privacy_request (
   completed_at        timestamptz,
   cancelled_at        timestamptz,
   closed_reason       text CHECK (length(closed_reason) <= 64),   -- codigo curto, sem PII
+  note                text CHECK (length(note) <= 1000),          -- BE-008: descricao livre do titular (CORRECTION); nunca devolvida pela API; zerada ao anonimizar o usuario
   CONSTRAINT privacy_verification_ck CHECK ((identity_verified_at IS NULL) = (verification_method IS NULL)),
   CONSTRAINT privacy_erasure_verified_ck CHECK (request_type <> 'ANONYMIZATION' OR (identity_verified_at IS NOT NULL AND reauth_jti_hash IS NOT NULL)),
   CONSTRAINT privacy_schedule_ck CHECK ((request_type = 'ANONYMIZATION') = (scheduled_for IS NOT NULL))
 );
 CREATE UNIQUE INDEX privacy_request_open_uq ON nina.privacy_request (user_id, request_type) WHERE status IN ('REQUESTED', 'SCHEDULED', 'IN_PROGRESS');
 CREATE INDEX privacy_request_due_ix ON nina.privacy_request (due_at) WHERE status IN ('REQUESTED', 'SCHEDULED', 'IN_PROGRESS');
+ALTER TABLE nina.data_export_request ADD CONSTRAINT data_export_privacy_request_fk FOREIGN KEY (privacy_request_id) REFERENCES nina.privacy_request(id);
+CREATE UNIQUE INDEX data_export_privacy_request_uq ON nina.data_export_request (privacy_request_id) WHERE privacy_request_id IS NOT NULL;
 COMMENT ON TABLE nina.privacy_request IS 'ADR-0010 item 3: caminho de DSAR para nao-Owner. ANONYMIZATION anonimiza dados pessoais proprios (fulfill_privacy_erasure) e nunca apaga dado de bebe.';
 
 -- -----------------------------------------------------------------------------
@@ -2045,11 +2406,13 @@ BEGIN
   DELETE FROM nina.email_verification_code WHERE user_id = p_user;
   DELETE FROM nina.email_change_request WHERE user_id = p_user;
   DELETE FROM nina.reauth_jti WHERE user_id = p_user;
+  UPDATE nina.privacy_request SET note = NULL WHERE user_id = p_user AND note IS NOT NULL;   -- BE-008: texto livre do titular nao sobrevive a anonimizacao
   DELETE FROM nina.user_identity WHERE user_id = p_user;
   DELETE FROM nina.user_credential WHERE user_id = p_user;
   DELETE FROM nina.auth_session WHERE user_id = p_user;              -- cascata: refresh_token
   GET DIAGNOSTICS n_sess = ROW_COUNT;
   UPDATE nina.family_entitlement_member SET removed_at = now() WHERE user_id = p_user AND removed_at IS NULL;
+  DELETE FROM nina.family_seat_invite WHERE family_id IN (SELECT id FROM nina.family WHERE owner_user_id = p_user);   -- hash de e-mail de terceiro pendente
   UPDATE nina.data_export_request SET file_ref = NULL, status = 'EXPIRED' WHERE user_id = p_user AND file_ref IS NOT NULL;
   UPDATE nina.app_user SET status = 'DELETED', email = NULL, display_name = NULL, email_verified_at = NULL, locale = NULL,
          timezone = NULL, deleted_at = now() WHERE id = p_user;
@@ -2168,7 +2531,7 @@ END $$;
 -- livro-razao de reautenticacao (escopo PRIVACY_REQUEST, consumido nos ultimos 10 min, uso unico), nao por texto livre.
 -- ANONYMIZATION nao e aceita de Owner ativo de bebe (NN013) e nasce SCHEDULED: so e cumprida apos scheduled_for
 -- (= requested_at + privacy.deletion_grace_days), cancelavel ate la, como a exclusao de conta.
-CREATE FUNCTION nina.open_privacy_request(p_type text, p_verification text, p_reauth_jti_hash bytea) RETURNS uuid
+CREATE FUNCTION nina.open_privacy_request(p_type text, p_verification text, p_reauth_jti_hash bytea, p_note text DEFAULT NULL) RETURNS uuid
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = nina, pg_temp AS $$
 DECLARE v_user uuid := nina.current_user_id(); v_id uuid := gen_random_uuid(); v_due timestamptz; v_sched timestamptz;
 BEGIN
@@ -2189,9 +2552,9 @@ BEGIN
   IF p_type = 'ANONYMIZATION' THEN
     v_sched := now() + make_interval(days => nina.param_int('privacy.deletion_grace_days', 7));
   END IF;
-  INSERT INTO nina.privacy_request (id, user_id, request_type, status, due_at, scheduled_for, identity_verified_at, verification_method, reauth_jti_hash)
+  INSERT INTO nina.privacy_request (id, user_id, request_type, status, due_at, scheduled_for, identity_verified_at, verification_method, reauth_jti_hash, note)
   VALUES (v_id, v_user, p_type, CASE WHEN p_type = 'ANONYMIZATION' THEN 'SCHEDULED' ELSE 'REQUESTED' END, v_due, v_sched, now(),
-          'REAUTHENTICATION', p_reauth_jti_hash);
+          'REAUTHENTICATION', p_reauth_jti_hash, nullif(btrim(p_note), ''));
   INSERT INTO nina.audit_event (actor_user_id, action, entity_type, entity_id, metadata_safe, is_critical)
   VALUES (v_user, 'privacy.request_opened', 'PRIVACY_REQUEST', v_id,
           jsonb_build_object('request_type', p_type, 'due_at', v_due), true);
@@ -2205,7 +2568,8 @@ LANGUAGE plpgsql SECURITY DEFINER SET search_path = nina, pg_temp AS $$
 DECLARE v_user uuid := nina.current_user_id();
 BEGIN
   UPDATE nina.privacy_request SET status = 'CANCELLED', cancelled_at = now(), closed_reason = 'USER_CANCELLED'
-   WHERE id = p_request AND user_id = v_user AND status IN ('REQUESTED', 'SCHEDULED');
+   WHERE id = p_request AND user_id = v_user
+     AND (status = 'REQUESTED' OR (status = 'SCHEDULED' AND scheduled_for > now()));   -- BE-008: depois de scheduled_for nao cancela (contrato: 409)
   IF NOT FOUND THEN
     RAISE EXCEPTION 'requisicao inexistente, de outro usuario ou ja encerrada' USING ERRCODE = 'NN015';
   END IF;
@@ -2268,6 +2632,37 @@ BEGIN
           jsonb_build_object('request_id', p_request, 'on_time', now() <= v_req.due_at) || v_scrub, true);
   INSERT INTO nina.outbox_message (aggregate_type, aggregate_id, event_type)
   VALUES ('USER', v_req.user_id, 'PersonalDataErased');
+END $$;
+
+-- Link de download da exportacao (RF-044-A4, BE-008): curto (ate 5 min) e de USO UNICO. O app so emite o link do PROPRIO arquivo
+-- pronto (READY, nao expirado); o instante de expiracao e do BANCO (now()), nunca do cliente. Emitir outro link invalida o anterior.
+CREATE FUNCTION nina.issue_export_download_link(p_export uuid, p_link uuid, p_ttl_seconds integer) RETURNS timestamptz
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = nina, pg_temp AS $$
+DECLARE v_user uuid := nina.current_user_id(); v_exp timestamptz;
+BEGIN
+  IF v_user IS NULL OR p_link IS NULL THEN RETURN NULL; END IF;
+  UPDATE nina.data_export_request
+     SET download_link_id = p_link, download_link_expires_at = now() + make_interval(secs => least(greatest(coalesce(p_ttl_seconds, 300), 30), 300))
+   WHERE id = p_export AND user_id = v_user AND status = 'READY' AND file_ref IS NOT NULL AND expires_at > now()
+   RETURNING download_link_expires_at INTO v_exp;
+  RETURN v_exp;                                          -- NULL = exportacao inexistente, alheia, nao pronta ou expirada
+END $$;
+
+-- Consome o link (uso unico, atomico): devolve a referencia do arquivo (file_ref) ou NULL (link invalido, ja usado ou vencido). Quem a
+-- chama prova a posse do link (segredo aleatorio de 128 bits assinado pela API). Audita a entrega (critica) em nome do titular.
+CREATE FUNCTION nina.consume_export_download_link(p_export uuid, p_link uuid) RETURNS text
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = nina, pg_temp AS $$
+DECLARE v_user uuid; v_ref text;
+BEGIN
+  IF p_export IS NULL OR p_link IS NULL THEN RETURN NULL; END IF;
+  UPDATE nina.data_export_request SET download_link_id = NULL, download_link_expires_at = NULL
+   WHERE id = p_export AND download_link_id = p_link AND download_link_expires_at > now()
+     AND status = 'READY' AND file_ref IS NOT NULL AND expires_at > now()
+   RETURNING user_id, file_ref INTO v_user, v_ref;
+  IF NOT FOUND THEN RETURN NULL; END IF;
+  INSERT INTO nina.audit_event (actor_user_id, action, entity_type, entity_id, metadata_safe, is_critical)
+  VALUES (v_user, 'data_export.downloaded', 'EXPORT', p_export, '{}'::jsonb, true);
+  RETURN v_ref;
 END $$;
 
 -- Restore de backup (SEC-064/SR-011): reaplica as exclusoes que o backup ressuscitou. Idempotente; so o worker executa.
@@ -3051,6 +3446,8 @@ CREATE POLICY app_insert ON nina.consent_record FOR INSERT TO nina_app
 
 CREATE POLICY app_insert ON nina.data_export_request FOR INSERT TO nina_app
   WITH CHECK (user_id = nina.current_user_id() AND status = 'REQUESTED' AND file_ref IS NULL AND expires_at IS NULL AND completed_at IS NULL
+              AND download_link_id IS NULL AND download_link_expires_at IS NULL
+              AND (privacy_request_id IS NULL OR privacy_request_id IN (SELECT pr.id FROM nina.privacy_request pr WHERE pr.user_id = nina.current_user_id()))
               AND baby_ids <@ ARRAY(SELECT nina.readable_babies()));
 
 -- exclusao de conta: o pedido nasce por nina.request_account_deletion (confirmacao comprovada); o app so CANCELA o proprio.
@@ -3156,6 +3553,8 @@ CREATE POLICY app_select ON nina.family_entitlement FOR SELECT TO nina_app
 ALTER TABLE nina.family_entitlement_member ENABLE ROW LEVEL SECURITY;
 CREATE POLICY app_select ON nina.family_entitlement_member FOR SELECT TO nina_app
   USING (user_id = nina.current_user_id() OR nina.owns_entitlement(entitlement_id));
+ALTER TABLE nina.family_seat_invite ENABLE ROW LEVEL SECURITY;      -- BE-007: so o titular da familia le a propria pendencia; escrita so por funcao definer
+CREATE POLICY app_select ON nina.family_seat_invite FOR SELECT TO nina_app USING (family_id IN (SELECT f.id FROM nina.family f));
 
 -- config_admin le o historico de configuracao (a tabela tem RLS ligada)
 CREATE POLICY config_admin_read ON nina.config_change FOR SELECT TO nina_config_admin USING (true);
@@ -3216,7 +3615,7 @@ GRANT SELECT, INSERT, DELETE ON nina.notification_preference TO nina_app;
 GRANT UPDATE (enabled, lead_time_minutes, quiet_hours_start, quiet_hours_end) ON nina.notification_preference TO nina_app;
 GRANT SELECT ON nina.notification_job TO nina_app;                                   -- criado/atualizado pelo worker
 GRANT INSERT (aggregate_type, aggregate_id, event_type, payload) ON nina.outbox_message TO nina_app;   -- INSERT-only, so estas colunas (NR-11)
-GRANT SELECT ON nina.subscription, nina.family_entitlement, nina.family_entitlement_member TO nina_app;
+GRANT SELECT ON nina.subscription, nina.family_entitlement, nina.family_entitlement_member, nina.family_seat_invite TO nina_app;
 GRANT SELECT, INSERT ON nina.consent_record TO nina_app;
 GRANT SELECT, INSERT ON nina.data_export_request TO nina_app;
 GRANT SELECT ON nina.account_deletion_request TO nina_app;
@@ -3245,7 +3644,13 @@ GRANT EXECUTE ON FUNCTION nina.my_plan_code(), nina.my_has_feature(text), nina.s
   nina.inspect_invitation(bytea), nina.accept_invitation(bytea, text, text, text, text, text), nina.decline_invitation(bytea),
   nina.leave_baby(uuid), nina.remove_member(uuid), nina.set_member_role(uuid, text), nina.transfer_ownership(uuid, uuid, bytea),
   nina.request_account_deletion(bytea), nina.confirm_account_deletion(uuid, bytea),
-  nina.open_privacy_request(text, text, bytea), nina.cancel_privacy_request(uuid) TO nina_app;
+  nina.open_privacy_request(text, text, bytea, text), nina.cancel_privacy_request(uuid),
+  nina.issue_export_download_link(uuid, uuid, integer), nina.consume_export_download_link(uuid, uuid),
+  nina.baby_audit_events(uuid, integer, bigint) TO nina_app;
+-- BE-007 (assinaturas): recibo validado pela API, assento adicional, entitlement/assentos do chamador e perguntas de recurso por familia/bebe
+GRANT EXECUTE ON FUNCTION nina.apply_subscription_receipt(text, text, text, text, text, timestamptz, timestamptz, boolean, text),
+  nina.assign_family_seat(uuid, text), nina.release_family_seat(), nina.claim_family_seat(), nina.my_entitlement(), nina.my_family_seats(),
+  nina.family_has_feature(uuid, text), nina.baby_has_feature(uuid, text), nina.plan_has_feature(text, text) TO nina_app;
 
 -- ---- nina_worker: leitura ampla (menos segredos) e DML SO nas tabelas operacionais; nenhum DML em tabelas append-only
 GRANT SELECT ON ALL TABLES IN SCHEMA nina TO nina_worker;
@@ -3294,6 +3699,28 @@ INSERT INTO nina.app_parameter (param_key, value, value_type, description) VALUE
   ('consent.retention_months',          '60'::jsonb,    'INT',    'SR-005: idade minima (meses) para purgar consentimento SUBSTITUIDO; piso fixo 60. Validar DJ-06'),
   ('erasure_ledger.retention_days',     '90'::jsonb,    'INT',    'SR-011: retencao do ledger de exclusoes (>= ciclo de backup de 35 dias)');
 
+-- BE-005b: limites publicados em GET /reference-data (lidos pelo Tracking via nina.param_int) e catalogos do cliente.
+-- Volumes 500 mL = exemplo do contrato; D-22 (limites plausiveis de volume) segue em aberto, valor PROVISORIO e editavel (maximo do banco: 5000).
+INSERT INTO nina.app_parameter (param_key, value, value_type, description) VALUES
+  ('limits.sync_max_clock_skew_seconds',        '86400'::jsonb,  'INT', 'Tolerancia (s) entre client_created_at e o relogio do servidor; acima => mutacao aplicada com aviso CLIENT_CLOCK_SKEW (0..604800)'),
+  ('limits.sync_max_events_per_baby_per_day',   '20000'::jsonb,  'INT', 'Cota diaria de mutacoes aceitas por bebe (429 QUOTA_EXCEEDED acima)'),
+  ('limits.sync_max_entities_per_baby',         '250000'::jsonb, 'INT', 'Teto de entidades vivas por bebe (CREATE acima => REJECTED ENTITY_QUOTA_EXCEEDED)'),
+  ('limits.bottle_volume_ml_max',               '500'::jsonb,    'INT', 'D-22 (provisorio): volume maximo de mamadeira (mL), 1..5000 (CHECK do banco)'),
+  ('limits.pumping_volume_ml_max',              '500'::jsonb,    'INT', 'D-22 (provisorio): volume maximo de uma sessao de extracao (mL), 1..5000 (CHECK do banco)'),
+  ('limits.aggregates_min_days_required',       '3'::jsonb,      'INT', 'Dias com dados para o periodo semanal/mensal de /aggregates deixar de ser insuficiente (1..31)'),
+  ('privacy.request_ack_hours',                 '48'::jsonb,     'INT', 'privacy-spec 5: meta de confirmacao de recebimento de requisicao de privacidade, em horas (1..720). Validacao juridica: DJ-07'),
+  ('reference.version',                         '"2026.10.1"'::jsonb, 'STRING', 'Versao dos catalogos de GET /reference-data; incremente ao alterar um catalogo reference.*'),
+  ('reference.diaper_types',                    '["WET","DIRTY","MIXED","DRY","UNSPECIFIED"]'::jsonb, 'JSON', 'Catalogo publicado de DiaperType (ADR-0009). A aceitacao continua no CHECK de diaper_event.diaper_type: acrescentar valor exige o CHECK'),
+  ('reference.feeding_types',                   '["BREASTFEEDING","BOTTLE","SOLID","OTHER"]'::jsonb, 'JSON', 'Catalogo publicado de FeedingType. A aceitacao continua no CHECK de feeding_session.feeding_type'),
+  ('reference.milk_types',                      '["BREAST_MILK","FORMULA","MIXED","OTHER","UNSPECIFIED"]'::jsonb, 'JSON', 'Catalogo publicado de MilkType (so BOTTLE). A aceitacao continua no CHECK de feeding_session.milk_type'),
+  ('reference.sleep_methods',                   '["CRIB","LAP","STROLLER"]'::jsonb, 'JSON', 'Catalogo publicado de metodos/locais de sono (D-08); method_or_place e texto livre curto (<= 80), o catalogo e so sugestao de UI');
+
+-- BE-005b: gates do modulo de sono (ADR-0005). Nascem OPEN porque o contrato 1.0.1 nao preve erro de plano nestas operacoes
+-- (so 401/403/404) e o produto ainda nao decidiu o que e premium; para restringir: UPDATE status = 'GATED' + plan_feature, ou 'DISABLED'.
+INSERT INTO nina.feature_flag (flag_key, description, status) VALUES
+  ('sleep.predictions', 'GET /babies/{id}/predictions/sleep (previsao de proxima soneca e bedtime). Flag inexistente = bloqueado (FLAG_OFF)', 'OPEN'),
+  ('sleep.preferences', 'GET/PUT/DELETE /babies/{id}/sleep-preferences (meta de sonecas e faixa de bedtime)', 'OPEN');
+
 INSERT INTO nina.consent_purpose (purpose_key, description, is_required, scope, current_version, in_mvp) VALUES
   ('terms_of_use',        'Aceite dos Termos de Uso',                                   true,  'USER', '1.0.0', true),
   ('privacy_policy',      'Ciencia da Politica de Privacidade',                         true,  'USER', '1.0.0', true),
@@ -3327,11 +3754,44 @@ INSERT INTO nina.audit_action (action, is_critical, caller, results, allowed_key
   ('sync.conflict_resolved',        false, 'USER',       ARRAY['SUCCESS'], ARRAY['entity_type', 'fields', 'resolution', 'base_version', 'version']),
   ('data_export.requested',         true,  'USER',       ARRAY['SUCCESS'], ARRAY[]::text[]),
   ('data_export.downloaded',        true,  'USER',       ARRAY['SUCCESS'], ARRAY[]::text[]),
+  ('subscription.validated',        false, 'USER',       ARRAY['SUCCESS'], ARRAY['store', 'outcome', 'status']),
+  ('subscription.restored',         false, 'USER',       ARRAY['SUCCESS'], ARRAY['store', 'count']),
+  ('subscription.rejected',         false, 'USER',       ARRAY['DENIED'],  ARRAY['store', 'reason']),
+  ('entitlement.seat_assigned',     true,  'USER',       ARRAY['SUCCESS'], ARRAY['pending']),
+  ('entitlement.seat_claimed',      true,  'USER',       ARRAY['SUCCESS'], ARRAY[]::text[]),
+  ('entitlement.seat_released',     true,  'USER',       ARRAY['SUCCESS'], ARRAY[]::text[]),
   ('auth.login_failed',             false, 'PRE_AUTH',   ARRAY['FAILURE'], ARRAY[]::text[]),
   ('auth.email_verify_failed',      false, 'PRE_AUTH',   ARRAY['FAILURE'], ARRAY[]::text[]),
   ('auth.reauth_failed',            false, 'PRE_AUTH',   ARRAY['FAILURE'], ARRAY[]::text[]),
   ('support.access_granted',        true,  'PRIVILEGED', ARRAY['SUCCESS', 'DENIED'], ARRAY['reason_code']),
   ('retention.job_run',             false, 'PRIVILEGED', ARRAY['SUCCESS', 'FAILURE'], ARRAY['job', 'count']);
+
+-- Acoes gravadas DIRETO por funcoes/gatilhos definer (caller INTERNAL: nenhuma funcao de registro as aceita). Entram no catalogo para
+-- declarar as chaves de metadata que a API pode EXPOR (nina.audit_public_metadata): o que nao esta aqui nunca sai.
+INSERT INTO nina.audit_action (action, is_critical, caller, results, allowed_keys) VALUES
+  ('account.cascade_shared_baby_erased', true,  'INTERNAL', ARRAY['SUCCESS'], ARRAY['other_active_members', 'confirmed_at', 'confirmation_method', 'request_id']),
+  ('account.deletion_cancelled',         true,  'INTERNAL', ARRAY['SUCCESS'], ARRAY['request_id']),
+  ('account.deletion_requested',         true,  'INTERNAL', ARRAY['SUCCESS'], ARRAY['request_id', 'grace_days', 'scheduled_for', 'confirmed']),
+  ('account.erased',                     true,  'INTERNAL', ARRAY['SUCCESS'], ARRAY['policy', 'request_id', 'consents_revoked', 'authorship_rows', 'memberships_removed', 'push_devices', 'sessions']),
+  ('audit.purged',                       true,  'INTERNAL', ARRAY['SUCCESS'], ARRAY[]::text[]),
+  ('auth.email_change_requested',        false, 'INTERNAL', ARRAY['SUCCESS'], ARRAY[]::text[]),
+  ('auth.email_changed',                 true,  'INTERNAL', ARRAY['SUCCESS'], ARRAY[]::text[]),
+  ('baby.deleted_by_owner',              true,  'INTERNAL', ARRAY['SUCCESS'], ARRAY['other_active_members']),
+  ('baby.erased',                        true,  'INTERNAL', ARRAY['SUCCESS'], ARRAY[]::text[]),
+  ('baby.invitation_accepted',           true,  'INTERNAL', ARRAY['SUCCESS'], ARRAY['role']),
+  ('baby.invitation_declined',           false, 'INTERNAL', ARRAY['SUCCESS'], ARRAY[]::text[]),
+  ('baby.member_left',                   true,  'INTERNAL', ARRAY['SUCCESS'], ARRAY[]::text[]),
+  ('baby.member_removed',                true,  'INTERNAL', ARRAY['SUCCESS'], ARRAY['was']),
+  ('baby.member_role_changed',           true,  'INTERNAL', ARRAY['SUCCESS'], ARRAY['role']),
+  ('baby.ownership_transferred',         true,  'INTERNAL', ARRAY['SUCCESS'], ARRAY['reason']),
+  ('backup.erasure_reapplied',           true,  'INTERNAL', ARRAY['SUCCESS'], ARRAY[]::text[]),
+  ('config.changed',                     true,  'INTERNAL', ARRAY['SUCCESS'], ARRAY[]::text[]),
+  ('consent.purged',                     true,  'INTERNAL', ARRAY['SUCCESS'], ARRAY[]::text[]),
+  ('entitlement.manual_granted',         true,  'INTERNAL', ARRAY['SUCCESS'], ARRAY[]::text[]),
+  ('privacy.erasure_completed',          true,  'INTERNAL', ARRAY['SUCCESS'], ARRAY['request_id', 'on_time', 'consents_revoked', 'authorship_rows', 'memberships_removed', 'push_devices', 'sessions']),
+  ('privacy.request_cancelled',          true,  'INTERNAL', ARRAY['SUCCESS'], ARRAY['request_id']),
+  ('privacy.request_closed',             true,  'INTERNAL', ARRAY['SUCCESS'], ARRAY['request_type', 'status', 'on_time']),
+  ('privacy.request_opened',             true,  'INTERNAL', ARRAY['SUCCESS'], ARRAY['request_type', 'due_at']);
 
 INSERT INTO nina.outbox_event_type (event_type, aggregate_type, allowed_keys) VALUES
   ('BabyDeleted',                 'BABY',            ARRAY[]::text[]),

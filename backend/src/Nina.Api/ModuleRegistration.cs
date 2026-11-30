@@ -28,13 +28,16 @@ internal static class ModuleRegistration
         .AddSleepIntelligenceModule()
         .AddNotificationsModule()
         .AddSubscriptionsModule()
-        .AddPrivacyModule();
+        .AddPrivacyModule(configuration);
 
     public static IEndpointRouteBuilder MapNinaModules(this IEndpointRouteBuilder app)
     {
         app.MapIdentityModule();
         app.MapFamilyModule();
         app.MapTrackingModule();
+        app.MapPrivacyModule();
+        app.MapSubscriptionsModule();
+        app.MapSleepIntelligenceModule();
         return app;
     }
 }

@@ -118,6 +118,13 @@ public struct MutationQueueState: Equatable, Sendable {
         mutations.filter { $0.entityId == entityId && $0.state != .rejected }.count
     }
 
+    /// Menor `nextAttemptAt` entre as pendentes (backoff, `Retry-After` ou janela de "Desfazer"): quando o motor
+    /// deve acordar de novo. `nil` se nenhuma pendente está aguardando um horário.
+    public func nextAttemptDate(babyId: UUID? = nil) -> Date? {
+        mutations.filter { $0.state == .pending && (babyId == nil || $0.babyId == babyId) }
+            .compactMap(\.nextAttemptAt).min()
+    }
+
     /// Próximo lote a enviar, em ordem. Regras:
     /// - só `pending` com `nextAttemptAt` vencido;
     /// - nada de uma entidade (ou de quem depende dela) passa à frente de uma mutação anterior dela que não

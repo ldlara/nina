@@ -305,20 +305,28 @@ public final class TrackingViewModel {
         await reload()
     }
 
-    /// Roda o motor de sync e reflete o resultado no indicador. Com o stub (`notImplemented`) nada muda.
+    /// Roda o motor de sync e reflete o resultado no indicador; depois recarrega as listas (o pull pode ter trazido
+    /// registros de outros aparelhos e o push muda o estado "aguardando envio"). Com o stub nada muda.
     public func runSync() async {
         guard !isSyncing else { return }
         isSyncing = true
-        let outcome = await sync.syncNow(babyId: context.babyId)
+        let outcome = await sync.syncNow(babyId: nil)
         isSyncing = false
         switch outcome {
         case .completed:
             failingSince = nil
         case .failed:
             if failingSince == nil { failingSince = now() }
-        case .offline, .notImplemented:
+        case .offline, .notImplemented, .signedOut, .rateLimited:
+            // Offline: o indicador já mostra. Limite de taxa: o motor adia sozinho (nada de falha ao usuário).
             break
         }
+        if outcome != .notImplemented { await reload() }
+    }
+
+    /// Relógio do aparelho fora da tolerância do servidor: aviso discreto (UX 4.13), nunca modal.
+    public func showClockSkewWarning() {
+        banner = UserMessage("sync.clock_skew")
     }
 
     public func discardRejected() async {

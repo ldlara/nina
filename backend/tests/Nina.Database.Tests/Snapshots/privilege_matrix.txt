@@ -97,3 +97,5 @@ nina_worker|sync_mutation|SELECT
 nina_worker|tombstone|SELECT
 nina_worker|user_identity|SELECT
 nina_worker|wake_event|SELECT
+nina_app|family_seat_invite|SELECT
+nina_worker|family_seat_invite|SELECT

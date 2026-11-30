@@ -72,3 +72,14 @@ data class MutationEntity(
     val nextAttemptAt: Long,
     val lastErrorCode: String?,
 )
+
+/**
+ * Cursor opaco do `/sync/pull` por bebê (ADR-0003). Vive no Room do aparelho: cada instalação tem o seu, é apagado junto
+ * com os dados do bebê (acesso revogado) e com o logout. O app nunca o interpreta.
+ */
+@Entity(tableName = "sync_cursor")
+data class SyncCursorEntity(
+    @PrimaryKey val babyId: String,
+    val cursor: String,
+    val updatedAt: Long,
+)

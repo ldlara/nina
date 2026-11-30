@@ -20,7 +20,7 @@ public sealed class ApiForwarder(HttpClient http, Microsoft.Extensions.Options.I
         ["Authorization", "Accept", "Accept-Language", "Idempotency-Key", "If-Match", "X-Reauth-Token", "User-Agent", "X-Request-Id"];
 
     private static readonly string[] ResponseHeaders =
-        ["Retry-After", "WWW-Authenticate", "Idempotent-Replayed", "ETag", "X-Request-Id", "Deprecation", "Sunset"];
+        ["Retry-After", "WWW-Authenticate", "Idempotent-Replayed", "ETag", "X-Request-Id", "Deprecation", "Sunset", "Location", "Content-Disposition"];
 
     public async Task ForwardAsync(HttpContext context)
     {

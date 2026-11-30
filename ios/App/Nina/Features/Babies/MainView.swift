@@ -15,7 +15,12 @@ struct MainView: View {
 
     var body: some View {
         content
-            .task { await babies.load() }
+            .task {
+                await babies.load()
+                container.syncCoordinator.requestSync()
+            }
+            // Bebê novo na lista (login, convite aceito): puxa o snapshot dele.
+            .onChange(of: babies.babies.map(\.id)) { _, _ in container.syncCoordinator.requestSync() }
             .sheet(isPresented: Binding(get: { pendingInviteToken != nil },
                                         set: { if !$0 { pendingInviteToken = nil } })) {
                 InvitationAcceptScreen(container: container, token: pendingInviteToken ?? "")
@@ -45,6 +50,22 @@ struct MainView: View {
                 }
                 .task(id: tracking.context) { await tracking.reload() }
                 .onChange(of: container.network.isOnline, initial: true) { _, online in tracking.isOnline = online }
+                // Indicador, recarga e avisos do sync que roda fora do ViewModel (abrir o app, rede, segundo plano).
+                .onChange(of: container.syncCoordinator.isSyncing, initial: true) { _, syncing in
+                    tracking.isSyncing = syncing
+                }
+                .onChange(of: container.syncCoordinator.failingSince, initial: true) { _, since in
+                    tracking.failingSince = since
+                }
+                .onChange(of: container.syncCoordinator.completionCount) { _, _ in
+                    Task { await tracking.reload() }
+                }
+                .onChange(of: container.syncCoordinator.clockSkewDetected, initial: true) { _, skewed in
+                    if skewed {
+                        tracking.showClockSkewWarning()
+                        container.syncCoordinator.dismissClockSkew()
+                    }
+                }
                 .onChange(of: container.session.currentUser, initial: true) { _, user in container.updateCurrentUser(user) }
             }
         }

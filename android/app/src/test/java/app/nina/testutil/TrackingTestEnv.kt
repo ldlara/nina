@@ -33,16 +33,23 @@ fun babyEntity(id: String = BABY_ID, role: Role = Role.OWNER, tz: String = "Amer
 )
 
 /** Ambiente com Room **em memória** (Robolectric): repositório real + fila real, UUIDs sequenciais e relógio fixo. */
-class TrackingEnv(context: Context, val clock: TestClock = TestClock(), limits: TrackingLimits = TrackingLimits()) {
+class TrackingEnv(
+    context: Context,
+    val clock: TestClock = TestClock(),
+    limits: TrackingLimits = TrackingLimits(),
+    /** Aparelho: dois `TrackingEnv` com ids diferentes simulam dois aparelhos da mesma conta. */
+    val deviceId: String = DEVICE_ID,
+    private val idPrefix: String = "00000000-0000-4000-8000",
+) {
     val db: NinaDatabase = Room.inMemoryDatabaseBuilder(context, NinaDatabase::class.java).allowMainThreadQueries().build()
     private var counter = 0
     val writes = mutableListOf<Unit>()
 
-    fun nextId(): String = "00000000-0000-4000-8000-%012d".format(++counter)
+    fun nextId(): String = "$idPrefix-%012d".format(++counter)
 
     val repo = DefaultTrackingRepository(
         database = db, dao = db.trackingDao(), queue = db.mutationDao(), babies = db.babyDao(),
-        clock = clock, deviceId = { DEVICE_ID }, validator = EventValidator(clock, limits), newId = ::nextId,
+        clock = clock, deviceId = { deviceId }, validator = EventValidator(clock, limits), newId = ::nextId,
         onLocalWrite = { writes += Unit },
     )
     val queue = RoomMutationQueue(db, db.mutationDao(), db.trackingDao())
