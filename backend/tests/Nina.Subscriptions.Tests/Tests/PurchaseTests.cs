@@ -223,7 +223,11 @@ public sealed class PurchaseTests(PostgresFixture postgres) : SubscriptionsTestB
 
         var response = await SubmitAsync(owner, new JsonObject
         {
-            ["store"] = "APPLE", ["product_id"] = "nina.premium.monthly", ["apple_signed_transaction"] = credential, ["status"] = "ACTIVE", ["valid_until"] = "2099-01-01T00:00:00Z",
+            ["store"] = "APPLE",
+            ["product_id"] = "nina.premium.monthly",
+            ["apple_signed_transaction"] = credential,
+            ["status"] = "ACTIVE",
+            ["valid_until"] = "2099-01-01T00:00:00Z",
         });
 
         Assert.Equal(HttpStatusCode.BadRequest, response.Status);
