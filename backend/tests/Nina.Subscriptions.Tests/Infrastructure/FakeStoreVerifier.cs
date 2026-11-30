@@ -20,7 +20,13 @@ public sealed class FakeStoreVerifier : IAppleReceiptVerifier, IGoogleReceiptVer
         return credential;
     }
 
-    public Task<StoreReceipt> VerifyAsync(string credential, CancellationToken cancellationToken)
+    public Task<StoreReceipt> VerifyAsync(string signedTransaction, CancellationToken cancellationToken) =>
+        LookupAsync(signedTransaction);
+
+    Task<StoreReceipt> IGoogleReceiptVerifier.VerifyAsync(string purchaseToken, CancellationToken cancellationToken) =>
+        LookupAsync(purchaseToken);
+
+    private Task<StoreReceipt> LookupAsync(string credential)
     {
         Calls++;
         if (Unavailable)
