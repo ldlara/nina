@@ -20,7 +20,7 @@ public sealed class ApiForwarder(HttpClient http, Microsoft.Extensions.Options.I
         ["Authorization", "Accept", "Accept-Language", "Idempotency-Key", "If-Match", "X-Reauth-Token", "User-Agent", "X-Request-Id"];
 
     private static readonly string[] ResponseHeaders =
-        ["Retry-After", "WWW-Authenticate", "Idempotent-Replayed", "ETag", "X-Request-Id", "Deprecation", "Sunset", "Location", "Content-Disposition"];
+        ["Retry-After", "WWW-Authenticate", "Idempotent-Replayed", "ETag", "X-Request-Id", "Deprecation", "Sunset", "Location"];
 
     public async Task ForwardAsync(HttpContext context)
     {
@@ -77,6 +77,11 @@ public sealed class ApiForwarder(HttpClient http, Microsoft.Extensions.Options.I
             if (response.Content.Headers.ContentType is { } responseType)
             {
                 context.Response.ContentType = responseType.ToString();
+            }
+
+            if (response.Content.Headers.ContentDisposition is { } disposition)
+            {
+                context.Response.Headers.ContentDisposition = disposition.ToString();   // download do arquivo de exportação
             }
 
             if (response.StatusCode is not (System.Net.HttpStatusCode.NoContent or System.Net.HttpStatusCode.NotModified))
