@@ -207,7 +207,7 @@ class NetworkSyncEngineTest {
         assertEquals(SyncRunResult.Done, small.engine.syncNow())
         assertEquals(5, small.rows().size) // stale removido ao fim do snapshot completo, em 3 páginas
         assertNull(small.row(stale))
-        assertEquals(4, fake.pullQueries.size) // 1 falha + 3 páginas
+        assertEquals(3, fake.pullQueries.size) // a falha roteirizada não conta; 3 páginas de 2
         small.close()
     }
 
@@ -247,7 +247,7 @@ class NetworkSyncEngineTest {
 
     @Test fun `erro de rede mantem tudo com backoff`() = runBlocking {
         val id = d.diaper()
-        fake.scripted += MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AT_START)
+        fake.scripted += MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST)
         assertEquals(SyncRunResult.Offline, d.engine.syncNow())
         val m = d.queue.snapshot().single()
         assertEquals(MutationStatus.RETRY, m.status); assertEquals("NETWORK", m.lastErrorCode)

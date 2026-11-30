@@ -172,7 +172,7 @@ interface MutationDao {
     @Query("UPDATE sync_mutation SET status = 'PENDING' WHERE status = 'IN_FLIGHT'")
     suspend fun releaseInFlight()
 
-    @Query("UPDATE sync_mutation SET status = 'PENDING', nextAttemptAt = 0 WHERE status = 'RETRY'")
+    @Query("UPDATE sync_mutation SET status = 'PENDING', nextAttemptAt = 0 WHERE status IN ('RETRY', 'PENDING')")
     suspend fun retryNow()
 
     @Query("DELETE FROM sync_mutation")
