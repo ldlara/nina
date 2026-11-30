@@ -183,7 +183,8 @@ final class SyncEngineTests: XCTestCase {
         let a = SyncDevice(prefix: "a")
         let event = try await a.diaper()
         await a.sync()
-        let seeded = try XCTUnwrap(try await a.store.event(id: event.id))
+        let seededOptional = try await a.store.event(id: event.id)
+        let seeded = try XCTUnwrap(seededOptional)
         // O aparelho B já conhece o evento (versão 1) mas não puxa (sem lista de bebês): o resultado final só
         // pode vir da `entity` canônica devolvida pelo push.
         let b = SyncDevice(prefix: "b", store: InMemoryTrackingStore(events: [seeded]), babyIds: [])
