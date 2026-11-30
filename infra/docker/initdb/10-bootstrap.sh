@@ -34,8 +34,10 @@ if [ -n "${NINA_MASTER_KEY:-}" ]; then
   echo "[nina-init] instalando a chave de assinatura servidor-banco"
   KEY_HEX=$(printf '%s' "$NINA_MASTER_KEY" | base64 -d | od -An -tx1 -v | tr -d ' \n')
   DERIVED_HEX=$(printf 'nina.v1:db-mac' | openssl dgst -sha256 -mac HMAC -macopt "hexkey:${KEY_HEX}" -r | cut -d' ' -f1)
-  psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" -v key_hex="$DERIVED_HEX" \
-    -c "SELECT nina.provision_server_key(decode(:'key_hex', 'hex'))" >/dev/null
+  # O SQL vai pela entrada padrão: `psql -c` NAO interpola variáveis (:'key_hex'), só stdin/-f interpolam.
+  psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" -v key_hex="$DERIVED_HEX" >/dev/null <<'SQL'
+SELECT nina.provision_server_key(decode(:'key_hex', 'hex'));
+SQL
 else
   echo "[nina-init] AVISO: NINA_MASTER_KEY ausente; nina.server_key nao foi provisionada (reauth/codigo de e-mail falham fechado)" >&2
 fi
