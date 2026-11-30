@@ -70,7 +70,7 @@ public abstract class PrivacyTestBase(PostgresFixture postgres) : IntegrationTes
             ["password"] = s.Password,
             ["device"] = new JsonObject { ["device_id"] = Guid.NewGuid().ToString(), ["platform"] = "IOS", ["device_label"] = "Outro aparelho", ["app_version"] = "1.0.0" },
         });
-        Assert.Equal(HttpStatusCode.OK, response.Status);
+        Assert.True(response.Status == HttpStatusCode.OK, response.Json?.ToJsonString());
         return response.Json!["access_token"]!.GetValue<string>();
     }
 

@@ -69,7 +69,6 @@ public sealed class SeatTests(PostgresFixture postgres) : SubscriptionsTestBase(
         Assert.Equal("PENDING", additional["status"]!.GetValue<string>());
         Assert.Equal(1, assigned.Json["seats"]!["used"]!.GetValue<int>());
         Assert.DoesNotContain(email, additional["email_masked"]!.GetValue<string>(), StringComparison.Ordinal);
-        Assert.Equal(0, await CountAsync("family_seat_invite", $"email_hash = sha256(convert_to('{email}', 'UTF8')) AND false"));
         Assert.Equal(1, await CountAsync("family_seat_invite"));
 
         var newcomer = await Api.RegisterAndVerifyAsync(email);
@@ -195,7 +194,7 @@ public sealed class SeatTests(PostgresFixture postgres) : SubscriptionsTestBase(
         Assert.Equal(HttpStatusCode.OK, (await AssignByEmailAsync(owner, second.Email)).Status);
         Assert.Equal("PREMIUM", PlanOf(await GetEntitlementAsync(second)));
         Assert.Equal("FREE", PlanOf(await GetEntitlementAsync(first)));
-        Assert.Equal(HttpStatusCode.OK, (await AssignByEmailAsync(owner, first.Email)).Status is HttpStatusCode.Conflict ? HttpStatusCode.OK : HttpStatusCode.NotFound);
+        Assert.Equal("SEAT_TAKEN", (await AssignByEmailAsync(owner, first.Email)).Code);
     }
 
     [Fact]
