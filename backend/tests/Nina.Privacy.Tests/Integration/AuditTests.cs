@@ -28,7 +28,7 @@ public sealed class AuditTests(PostgresFixture postgres) : PrivacyTestBase(postg
         Assert.Contains(items, i => i!["action"]!.GetValue<string>() == "auth.reauth_consumed" && i["metadata_safe"]!["scope"] is not null && i["metadata_safe"]!["jti"] is null);
         Assert.Contains(items, i => i!["metadata_safe"]!["method"]?.GetValue<string>() == "PASSWORD");
         Assert.All(items, i => Assert.True(Guid.TryParse(i!["id"]!.GetValue<string>(), out _)));
-        Assert.Empty((await Api.GetAsync("/v1/me/audit-events", b.AccessToken)).Json!["items"]!.AsArray().Where(i => i!["action"]!.GetValue<string>().StartsWith("data_export", StringComparison.Ordinal)));
+        Assert.DoesNotContain((await Api.GetAsync("/v1/me/audit-events", b.AccessToken)).Json!["items"]!.AsArray(), i => i!["action"]!.GetValue<string>().StartsWith("data_export", StringComparison.Ordinal));
 
         var p1 = await Api.GetAsync("/v1/me/audit-events?limit=1", a.AccessToken);
         var token = p1.Json!["page"]!["next_page_token"]!.GetValue<string>();
