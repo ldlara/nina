@@ -170,7 +170,7 @@ public sealed class DeletionTests(PostgresFixture postgres) : PrivacyTestBase(po
         var headers = ApiClient.Headers(("X-Reauth-Token", token), ("Idempotency-Key", key));
         var first = await Api.PostAsync("/v1/me/deletion-request", new JsonObject { ["confirm"] = true }, owner.AccessToken, headers);
         Assert.Equal(HttpStatusCode.Accepted, first.Status);
-        Assert.Null(first.Json!["caregivers_notification"]!.GetValueKind() == System.Text.Json.JsonValueKind.Null ? null : "x");
+        Assert.Null(first.Json!["caregivers_notification"]);
         var replay = await Api.PostAsync("/v1/me/deletion-request", new JsonObject { ["confirm"] = true }, owner.AccessToken, headers);
         Assert.Equal("true", replay.Header("Idempotent-Replayed"));
     }

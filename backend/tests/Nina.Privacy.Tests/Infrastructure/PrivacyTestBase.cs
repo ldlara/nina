@@ -79,7 +79,7 @@ public abstract class PrivacyTestBase(PostgresFixture postgres) : IntegrationTes
 
     private async Task<ApiResponse> SendWithReauthAsync(HttpMethod method, string path, JsonNode? body, Session s, string scope, string? bearer)
     {
-        var token = await Api.ReauthAsync(s, scope);
+        var token = await Api.ReauthAsync(bearer is null ? s : s with { AccessToken = bearer }, scope);
         return await Api.SendAsync(method, path, body, bearer ?? s.AccessToken, ApiClient.Header("X-Reauth-Token", token));
     }
 
