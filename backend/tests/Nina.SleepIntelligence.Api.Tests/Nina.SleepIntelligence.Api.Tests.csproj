@@ -23,6 +23,5 @@
   </ItemGroup>
   <ItemGroup>
     <Using Include="Xunit" />
-    <Using Include="Nina.Tracking.Tests.Infrastructure.Session" Alias="Session" />
   </ItemGroup>
 </Project>

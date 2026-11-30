@@ -2,7 +2,7 @@ using System.Net;
 using Nina.Tracking.Tests.Infrastructure;
 using Npgsql;
 
-namespace Nina.SleepIntelligence.Api.Tests;
+namespace Nina.SleepApi.Tests;
 
 /// <summary><c>GET /reference-data</c>: catálogos, políticas e limites vindos de <c>app_parameter</c>; cache por ETag; e o seed que o Tracking lê.</summary>
 public sealed class ReferenceDataTests(PostgresFixture postgres) : SleepTestBase(postgres)

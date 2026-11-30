@@ -3,7 +3,7 @@ using System.Text;
 using System.Text.Json.Nodes;
 using Nina.Tracking.Tests.Infrastructure;
 
-namespace Nina.SleepIntelligence.Api.Tests;
+namespace Nina.SleepApi.Tests;
 
 /// <summary><c>GET|PUT|DELETE /babies/{id}/sleep-preferences</c> (RF-014): substituição do conjunto, reset, versão/ETag, validação, papéis e IDOR.</summary>
 public sealed class PreferencesTests(PostgresFixture postgres) : SleepTestBase(postgres)

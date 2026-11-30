@@ -1,9 +1,11 @@
 using System.Net;
 using Microsoft.Extensions.DependencyInjection;
+using Nina.SleepIntelligence;
 using Nina.Tracking.Tests.Infrastructure;
+using Session = Nina.Tracking.Tests.Infrastructure.Session;
 using Npgsql;
 
-namespace Nina.SleepIntelligence.Api.Tests;
+namespace Nina.SleepApi.Tests;
 
 /// <summary>Entitlement por flag (ADR-0005) e a API pública para outros módulos, inclusive com o papel <c>nina_worker</c> (sem HTTP).</summary>
 public sealed class GateAndWorkerTests(PostgresFixture postgres) : SleepTestBase(postgres)

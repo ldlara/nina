@@ -1,10 +1,12 @@
 using System.Net;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.DependencyInjection;
+
 using Nina.SleepIntelligence;
 using Nina.Tracking.Tests.Infrastructure;
+using Session = Nina.Tracking.Tests.Infrastructure.Session;
 
-namespace Nina.SleepIntelligence.Api.Tests;
+namespace Nina.SleepApi.Tests;
 
 /// <summary><c>GET /babies/{id}/predictions/sleep</c> (RF-011..013): cálculo a partir dos registros de Tracking, formato do contrato, derivados e acesso.</summary>
 public sealed class PredictionTests(PostgresFixture postgres) : SleepTestBase(postgres)

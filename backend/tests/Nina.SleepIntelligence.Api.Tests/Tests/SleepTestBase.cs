@@ -4,7 +4,7 @@ using System.Text.Json.Nodes;
 using Nina.Tracking.Tests.Infrastructure;
 using Npgsql;
 
-namespace Nina.SleepIntelligence.Api.Tests;
+namespace Nina.SleepApi.Tests;
 
 /// <summary>
 /// Base dos testes do módulo: reaproveita a infraestrutura de integração (PostgreSQL real, API in-process como <c>nina_app</c> sob RLS) e acrescenta
